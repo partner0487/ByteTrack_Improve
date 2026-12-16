@@ -11,7 +11,8 @@ digraph G {
 
   subgraph cluster_det { label="① 偵測"; fontsize=13; fontcolor="#191919"; color="#cccccc"; style="rounded";
     yolo [label="自訓 YOLO11s\n(輸出連續信心分數)", fillcolor="#dceafb", color="#257de0"];
-    {rank=same; yolo; thr;}
+    owl  [label="OWLv2 開放詞彙\n(文字提示・零樣本・分數校正)", fillcolor="#fbe0ec", color="#ee7fac"];
+    {rank=same; yolo; owl; thr;}
     thr  [label="門檻切割\n(傳統影像處理)"];
   }
 
@@ -24,7 +25,7 @@ digraph G {
   }
 
   subgraph cluster_app { label="③ 產線應用"; {rank=same; cnt; alm; kpi;} fontsize=13; fontcolor="#191919"; color="#cccccc"; style="rounded";
-    cnt [label="越線計數＋預測越線\n每次計數附可信度"];
+    cnt [label="越線計數＋預測越線\n每次計數附可信度・類別投票"];
     alm [label="異常警示\n工件接觸・滯留卡料"];
     kpi [label="產量・輸送帶速度"];
   }
@@ -37,8 +38,10 @@ digraph G {
   }
 
   src1 -> pre; src2 -> pre;
-  pre -> yolo; pre -> thr;
-  yolo -> belt [label="框＋分數"]; thr -> belt;
+  prompt [label="文字提示\n(期中 Owl_Sam 格式)", shape=note, fillcolor="#ffffff"];
+  prompt -> owl;
+  pre -> yolo; pre -> owl; pre -> thr;
+  yolo -> belt [label="框＋分數"]; owl -> belt [label="每 k 幀"]; thr -> belt;
   a2 -> cnt; a2 -> alm; a2 -> kpi;
   cnt -> ui; alm -> ui; kpi -> ui;
   pre -> gt [style=dashed];

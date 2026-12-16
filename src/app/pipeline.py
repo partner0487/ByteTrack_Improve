@@ -55,6 +55,53 @@ class YoloDetector:
         return np.c_[b, s] if len(b) else np.zeros((0, 5))
 
 
+def parse_prompts(text: str) -> dict[str, list[str]]:
+    """期中 Owl_Sam 的提示格式：逗號分隔類別，'|' 分隔同一類別的同義描述；類別名稱取第一個描述。
+    例：'a peppercorn|a small round seed, a green cylinder' → 兩個類別。"""
+    out = {}
+    for part in text.split(","):
+        syn = [x.strip() for x in part.split("|") if x.strip()]
+        if syn:
+            out[syn[0]] = syn
+    return out
+
+
+class OwlPipelineDetector:
+    """開放詞彙偵測（OWLv2 零樣本）。分數校正：原始分數門檻 raw_thr 對應到 ByteTrack 的新軌跡門檻 0.6
+    （s' = min(1, s × 0.6 / raw_thr)），比它低的框進入第二階段的低信心區間。回傳 (N,6)：框、校正後分數、類別。"""
+
+    def __init__(self, model="owlv2-b16"):
+        from src.detect.owl import OwlDetector
+        self.owl = OwlDetector(model)
+        self.class_names: list[str] = []
+        self.scale = 1.0
+        self.raw_thr = 0.03
+
+    def configure(self, prompt_text: str, raw_thr: float):
+        prompts = parse_prompts(prompt_text)
+        if not prompts:
+            raise ValueError("請輸入至少一個文字提示")
+        if prompts != getattr(self, "_prompts", None):
+            self.owl.set_prompts(prompts)
+            self._prompts = prompts
+        self.class_names = list(prompts)
+        self.raw_thr = float(raw_thr)
+        self.scale = 0.6 / self.raw_thr
+
+    def __call__(self, frame):
+        d = self.owl(frame, threshold=self.raw_thr * 0.1 / 0.6)   # 只留校正後 ≥ 0.1 的框
+        if len(d):
+            d[:, 4] = np.minimum(1.0, d[:, 4] * self.scale)
+        return d
+
+
+def _iou_one(a, b):
+    iw = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    ih = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = iw * ih
+    return inter / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter + 1e-9)
+
+
 # ---------------------------------------------------------------- 設定與結果
 @dataclass
 class MonitorConfig:
@@ -73,6 +120,7 @@ class CountEvent:
     frame: int
     track_id: int
     flags: list[str]
+    label: str | None = None         # 開放詞彙偵測：整條軌跡多數決的類別
 
     @property
     def uncertain(self):
@@ -86,6 +134,7 @@ class MonitorResult:
     per_frame: list[dict]
     belt_v: np.ndarray | None
     frames: int
+    classes: list[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------- 主流程
@@ -108,14 +157,25 @@ def run_monitor(frames: Iterable[np.ndarray], detector: Callable, cfg: MonitorCo
     stall_run: dict[int, int] = {}
     stalled: set[int] = set()
     touching_active: set[tuple] = set()
+    votes: dict[int, dict[int, float]] = {}      # 軌跡 → {類別: 累計分數}（整條軌跡投票）
+    classes = list(getattr(detector, "class_names", None) or [])
     line_y = None
     f = 0
 
     for f, frame in enumerate(frames, start=1):
         H, W = frame.shape[:2]
         line_y = H * cfg.line_y_frac if line_y is None else line_y
-        dets = detector(frame)
-        tracks = trk.update(dets)
+        dets = np.asarray(detector(frame), dtype=float)
+        if dets.ndim != 2 or dets.shape[1] < 5:
+            dets = dets.reshape(-1, 5)
+        tracks = trk.update(dets[:, :5] if len(dets) else np.zeros((0, 5)))
+        if dets.shape[1] >= 6 and len(dets):   # 有類別：每條軌跡對到的偵測框，依分數投票給它的類別
+            for t in tracks:
+                ious = [_iou_one(t.tlbr, d) for d in dets[:, :4]]
+                j = int(np.argmax(ious))
+                if ious[j] >= 0.5:
+                    v_t = votes.setdefault(t.track_id, {})
+                    v_t[int(dets[j, 5])] = v_t.get(int(dets[j, 5]), 0.0) + float(dets[j, 4])
         v = trk.belt_velocity()
         speed = float(np.linalg.norm(v)) if v is not None else 0.0
 
@@ -142,7 +202,10 @@ def run_monitor(frames: Iterable[np.ndarray], detector: Callable, cfg: MonitorCo
                     flags.append("遺失後找回")
                 if len(t.history) <= 2:
                     flags.append("軌跡過短")
-                events.append(CountEvent(f, t.track_id, flags))
+                label = None
+                if classes and votes.get(t.track_id):
+                    label = classes[max(votes[t.track_id], key=votes[t.track_id].get)]
+                events.append(CountEvent(f, t.track_id, flags, label))
 
         # ---- 接觸警示：框之間距離太近（光學分選時會一起被噴走）
         boxes = [(t.track_id, t.tlbr) for t in tracks]
@@ -179,14 +242,15 @@ def run_monitor(frames: Iterable[np.ndarray], detector: Callable, cfg: MonitorCo
                           "belt_mm_s": speed * MM_PER_PX * cfg.fps})
 
         if writer is not None:
-            writer(draw(frame, tracks, trk, line_y, events, now_touch, stalled, speed, cfg))
+            names = {tid: classes[max(v, key=v.get)] for tid, v in votes.items() if v} if len(classes) > 1 else {}
+            writer(draw(frame, tracks, trk, line_y, events, now_touch, stalled, speed, cfg, names))
         if progress is not None:
             progress(f)
 
-    return MonitorResult(events, alerts, per_frame, trk.belt_velocity(), f)
+    return MonitorResult(events, alerts, per_frame, trk.belt_velocity(), f, classes)
 
 
-def draw(frame, tracks, trk, line_y, events, touching, stalled, speed, cfg):
+def draw(frame, tracks, trk, line_y, events, touching, stalled, speed, cfg, names=None):
     im = frame.copy()
     H, W = im.shape[:2]
     cv2.line(im, (0, int(line_y)), (W, int(line_y)), COL_LINE, 2, cv2.LINE_AA)
@@ -201,7 +265,8 @@ def draw(frame, tracks, trk, line_y, events, touching, stalled, speed, cfg):
         for p, q in zip(hist[:-1], hist[1:]):
             cv2.line(im, p, q, col, 2, cv2.LINE_AA)
         cv2.rectangle(im, (x1, y1), (x2, y2), col, 2, cv2.LINE_AA)
-        cv2.putText(im, str(t.track_id), (x1, max(12, y1 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, col, 2, cv2.LINE_AA)
+        tag = str(t.track_id) + (f" {names[t.track_id].split()[-1]}" if names and t.track_id in names else "")
+        cv2.putText(im, tag, (x1, max(12, y1 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, col, 2, cv2.LINE_AA)
     n, u = len(events), sum(e.uncertain for e in events)
     belt = f"{speed * MM_PER_PX * cfg.fps / 1000:.2f} m/s" if speed > 0 else "n/a"
     panel = f"count {n}  (check {u})   belt {belt}"

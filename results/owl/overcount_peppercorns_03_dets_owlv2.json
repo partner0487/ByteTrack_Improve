@@ -1,0 +1,165 @@
+{
+  "1": {
+    "counted": 100,
+    "正確": 92,
+    "重複": 6,
+    "誤判": 2,
+    "detail": [
+      {
+        "track": 12,
+        "type": "重複",
+        "gt": 86,
+        "frames": 12
+      },
+      {
+        "track": 24,
+        "type": "重複",
+        "gt": 97,
+        "frames": 5
+      },
+      {
+        "track": 55,
+        "type": "重複",
+        "gt": 119,
+        "frames": 12
+      },
+      {
+        "track": 57,
+        "type": "誤判",
+        "frames": 21
+      },
+      {
+        "track": 59,
+        "type": "重複",
+        "gt": 124,
+        "frames": 8
+      },
+      {
+        "track": 63,
+        "type": "重複",
+        "gt": 127,
+        "frames": 20
+      },
+      {
+        "track": 117,
+        "type": "誤判",
+        "frames": 11
+      },
+      {
+        "track": 118,
+        "type": "重複",
+        "gt": 177,
+        "frames": 11
+      }
+    ]
+  },
+  "2": {
+    "counted": 95,
+    "正確": 91,
+    "重複": 3,
+    "誤判": 1,
+    "detail": [
+      {
+        "track": 13,
+        "type": "重複",
+        "gt": 86,
+        "frames": 4
+      },
+      {
+        "track": 53,
+        "type": "重複",
+        "gt": 119,
+        "frames": 6
+      },
+      {
+        "track": 55,
+        "type": "誤判",
+        "frames": 10
+      },
+      {
+        "track": 117,
+        "type": "重複",
+        "gt": 177,
+        "frames": 3
+      }
+    ]
+  },
+  "4": {
+    "counted": 93,
+    "正確": 91,
+    "重複": 1,
+    "誤判": 1,
+    "detail": [
+      {
+        "track": 49,
+        "type": "重複",
+        "gt": 119,
+        "frames": 2
+      },
+      {
+        "track": 52,
+        "type": "誤判",
+        "frames": 4
+      }
+    ]
+  },
+  "6": {
+    "counted": 92,
+    "誤判": 3,
+    "正確": 88,
+    "重複": 1,
+    "detail": [
+      {
+        "track": 7,
+        "type": "誤判",
+        "frames": 1
+      },
+      {
+        "track": 24,
+        "type": "誤判",
+        "frames": 1
+      },
+      {
+        "track": 52,
+        "type": "重複",
+        "gt": 119,
+        "frames": 2
+      },
+      {
+        "track": 55,
+        "type": "誤判",
+        "frames": 3
+      }
+    ]
+  },
+  "8": {
+    "counted": 83,
+    "正確": 79,
+    "誤判": 2,
+    "重複": 2,
+    "detail": [
+      {
+        "track": 49,
+        "type": "誤判",
+        "frames": 1
+      },
+      {
+        "track": 60,
+        "type": "重複",
+        "gt": 119,
+        "frames": 1
+      },
+      {
+        "track": 61,
+        "type": "重複",
+        "gt": 122,
+        "frames": 1
+      },
+      {
+        "track": 65,
+        "type": "誤判",
+        "frames": 1
+      }
+    ]
+  }
+}

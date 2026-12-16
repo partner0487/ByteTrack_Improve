@@ -251,6 +251,62 @@ def fig_shape_demo(gt_id=11, frame=31):
     plt.close(fig)
 
 
+def fig_owl():
+    """開放詞彙偵測（OWLv2 零樣本）＋改良版追蹤：計數誤差 vs 速度，和自訓 YOLO11s 比較；
+    右圖拆解胡椒粒的計數：多數（重複軌跡、誤判）往上、漏數往下。"""
+    import json
+    C_OWL = "#ee7fac"
+    det_style = {"YOLO11s": dict(color=C["improved"], marker="o", label="自訓 YOLO11s（需標註＋訓練）"),
+                 "OWLv2": dict(color=C_OWL, marker="s", label="OWLv2 零樣本（只給文字提示）")}
+    paths = {"peppercorns_03": {"YOLO11s": "results/peppercorns_03_yolo", "OWLv2": "results/owl/peppercorns_03"},
+             "cylinders_06": {"YOLO11s": "results/cylinders_06_yolo", "OWLv2": "results/owl/cylinders_06"}}
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4.3), gridspec_kw={"width_ratios": [1, 1, 1.15]})
+    for ax, (seq, title, unit) in zip(axes[:2], (("peppercorns_03", "胡椒粒：計數誤差", "顆"),
+                                                 ("cylinders_06", "圓柱：計數誤差", "個"))):
+        n_gt = None
+        for det, p in paths[seq].items():
+            d = pd.read_csv(ROOT / p / "bench.csv")
+            s = d[(d.band == 0) & (d["drop"] == 0) & (d.tracker == "+belt+center")].sort_values("speed_x")
+            n_gt = int(s.count_gt.iloc[0])
+            st = det_style[det]
+            ax.plot(s.speed_x, s.count_err_pct, color=st["color"], marker=st["marker"], lw=2, ms=6,
+                    markeredgecolor=SURF, markeredgewidth=1.5, label=st["label"])
+        ax.set_title(f"{title}（{n_gt} {unit}）")
+        ax.set_xlabel("偵測間隔／輸送帶速度（×倍）")
+        ax.set_ylabel("計數誤差 (%)")
+        ax.set_xticks([1, 2, 3, 4, 6, 8])
+        ax.set_ylim(0, 15)
+    # 右：胡椒粒 OWLv2 的計數組成
+    oc = json.loads((ROOT / "results/owl/overcount_peppercorns_03_dets_owlv2.json").read_text(encoding="utf-8"))
+    ks = sorted(int(k) for k in oc)
+    dup = np.array([oc[str(k)].get("重複", 0) for k in ks])
+    fp = np.array([oc[str(k)].get("誤判", 0) for k in ks])
+    miss = np.array([92 - oc[str(k)].get("正確", 0) for k in ks])
+    ax = axes[2]
+    x = np.arange(len(ks))
+    ax.bar(x, dup, 0.55, color=C_OWL, label="重複（同一顆被追成兩條軌跡）")
+    ax.bar(x, fp, 0.55, bottom=dup, color=SURF, edgecolor=C_OWL, hatch="///", linewidth=1.2, label="誤判（不是工件）")
+    ax.bar(x, -miss, 0.55, color="#b5b5b5", label="漏數")
+    for i in range(len(ks)):
+        net = dup[i] + fp[i] - miss[i]
+        ax.annotate(f"淨 {net:+d}", (x[i], dup[i] + fp[i]), xytext=(0, 4), textcoords="offset points",
+                    ha="center", color=INK, fontsize=10)
+    ax.axhline(0, color=INK2, lw=1)
+    ax.set_xticks(x, [f"{k}×" for k in ks])
+    ax.set_ylim(-16, 12)
+    ax.set_ylabel("顆數（往上：多數，往下：漏數）")
+    ax.set_title("胡椒粒 OWLv2：計數誤差的組成")
+    ax.grid(axis="x", visible=False)
+    ax.legend(loc="lower left", fontsize=9)
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper center", ncol=2, bbox_to_anchor=(0.36, 1.07))
+    fig.text(0.0, -0.05, "追蹤器皆為改良版（速度先驗＋中心距離＋形狀採偵測值）。只評估測試段（每段錄影後半部），無遮擋。"
+             "OWLv2 分數以前半段最佳 F1 門檻校正到 0.6。偵測間隔 k ＝ 每 k 幀偵測一次（等同輸送帶加速 k 倍）。",
+             color=INK2, fontsize=9)
+    fig.savefig(OUT / "fig7_owl.png")
+    plt.close(fig)
+
+
 def main():
     OUT.mkdir(exist_ok=True)
     df = pd.read_csv(ROOT / "results" / "peppercorns_03" / "bench.csv")
@@ -263,6 +319,8 @@ def main():
     fig_iou_demo()
     fig_votes()
     fig_shape_demo()
+    if (ROOT / "results/owl/overcount_peppercorns_03_dets_owlv2.json").exists():
+        fig_owl()
     print("saved to", OUT)
 
 

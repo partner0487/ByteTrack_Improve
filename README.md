@@ -4,6 +4,8 @@
 
 原版 ByteTrack 在真實高速輸送帶（光學分選機錄影，192.9 fps）上，相鄰兩幀的框幾乎不重疊（IoU≈0.03），172 顆胡椒粒只數到 1 顆。本專題加入**輸送帶速度先驗**與**中心距離匹配**，原速～6 倍速的計數誤差降到 ≤ 1.2%，並整合計數可信度標記、異常警示與 Gradio 介面。
 
+延續期中專題（文字提示的開放詞彙偵測），偵測器也可以換成 **OWLv2**：只輸入文字提示、不需標註與訓練，搭配改良版追蹤每 k 幀偵測一次，k = 2～6 時計數誤差胡椒粒 ≤ 3.3%、圓柱 ≤ 1.4%。
+
 ## 安裝
 ```bash
 git clone --recursive https://github.com/partner0487/ByteTrack_Improve.git
@@ -20,6 +22,7 @@ pip install -r requirements.txt
 python -m src.app.app        # 開 http://127.0.0.1:7860
 ```
 需要 `weights/conveyor_yolo11s.pt` 與 `data/zenodo_tablesort/<錄影>/`（見下方資料）。
+選「OWLv2 開放詞彙」偵測器時，第一次會自動下載模型（google/owlv2-base-patch16-ensemble，約 600 MB）；文字提示沿用期中格式：逗號分隔類別、`|` 分隔同義描述，只支援英文。
 
 ## 資料
 | 資料 | 取得方式 | 放置位置 |
@@ -48,20 +51,29 @@ python tools/eval_yolo.py --weights weights/conveyor_yolo11s.pt
 python -m src.detect.yolo_conveyor --weights weights/conveyor_yolo11s.pt --seq <seq>
 python -m src.experiments.conveyor_bench --seq data/conveyor/peppercorns_03 --out results/peppercorns_03_yolo --dets dets_yolo.txt --start 380 --bands 0,80,160 --drops 0
 python -m src.experiments.conveyor_bench --seq data/conveyor/cylinders_06 --out results/cylinders_06_yolo --dets dets_yolo.txt --start 1751 --bands 0,80,160 --drops 0
-# 4. MOT17：只用高信心框 vs 完整 ByteTrack
+# 4. 開放詞彙（OWLv2 零樣本）：可行性、偵測快取與分數校正、追蹤、計數拆解
+python tools/owl_zeroshot_eval.py
+python -m src.detect.owl_conveyor --seq peppercorns_03 --start 380
+python -m src.detect.owl_conveyor --seq cylinders_06 --start 1751
+python -m src.experiments.conveyor_bench --seq data/conveyor/peppercorns_03 --out results/owl/peppercorns_03 --dets dets_owlv2.txt --start 380 --bands 0,80 --drops 0
+python -m src.experiments.conveyor_bench --seq data/conveyor/cylinders_06 --out results/owl/cylinders_06 --dets dets_owlv2.txt --start 1751 --bands 0,80 --drops 0
+python tools/diagnose_overcount.py --seq peppercorns_03 --dets dets_owlv2.txt --start 380 --skips 1,2,4,6,8
+python tools/diagnose_overcount.py --seq peppercorns_03 --dets dets_yolo.txt --start 380 --skips 1,2,4,6,8
+# 5. MOT17：只用高信心框 vs 完整 ByteTrack
 python -m src.detect.yolox_mot17
 python -m src.experiments.mot17_eval
-# 5. 圖表、並排影片、介面截圖
+# 6. 圖表、並排影片、介面截圖、Demo 影片
 python -m src.viz.make_figures
 python tools/make_compare_video.py --speed 2 --start 380 --max_frames 190 --out figures/compare_2x.mp4
 python tools/screenshot_app.py          # 需先啟動介面
+python tools/record_demo.py             # 需先啟動介面
 ```
 
 ## 程式結構
 ```
 src/tracker/byte_tracker.py   ByteTrack（可切換：只用高信心框、輸送帶速度先驗、中心距離匹配、形狀採用偵測值）
 src/conveyor/                 Tablesort 讀取（Bayer→BGR）、自動標準答案
-src/detect/                   YOLO 資料集、輸送帶偵測快取、MOT17 YOLOX 偵測快取
+src/detect/                   YOLO 資料集、輸送帶偵測快取、OWLv2 開放詞彙偵測與分數校正、MOT17 YOLOX 偵測快取
 src/eval/metrics.py           HOTA／MOTA／IDF1（TrackEval）
 src/experiments/              輸送帶壓力測試、MOT17 評估
 src/app/                      監控流程（計數、待確認、警示）與 Gradio 介面

@@ -19,6 +19,14 @@ def seek(page, t):
     page.wait_for_timeout(800)
 
 
+def set_slider(page, label, value):
+    """Gradio 滑桿旁的數字輸入框。"""
+    inp = page.get_by_label(label, exact=False).locator("xpath=ancestor::div[contains(@class,'block')][1]//input[@type='number']").first
+    inp.fill(str(value))
+    inp.press("Enter")
+    page.wait_for_timeout(300)
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as p:
@@ -35,6 +43,22 @@ def main():
         page.wait_for_timeout(3000)
         seek(page, 12.0)
         page.screenshot(path=str(OUT / "ui_monitor.png"), full_page=True)
+
+        # 1b. 開放詞彙：OWLv2、圓柱錄影、兩個類別的提示、偵測間隔 4
+        page.get_by_label("範例錄影").first.click()
+        page.get_by_role("option", name="cylinders_06").click()
+        page.get_by_label("OWLv2 開放詞彙（文字提示，零樣本）").check()
+        page.wait_for_timeout(500)
+        box = page.get_by_role("textbox", name="文字提示", exact=False)
+        box.fill("a green cylinder|a small green plastic cylinder, a peppercorn|a small round seed")
+        set_slider(page, "輸送帶速度倍率", 4)
+        set_slider(page, "最多處理幀數", 200)
+        page.get_by_role("button", name="開始監控").click()
+        page.wait_for_function("() => [...document.querySelectorAll('li')].some(l => l.innerText.includes('各類別'))",
+                               timeout=600000)
+        page.wait_for_timeout(3000)
+        seek(page, 3.0)
+        page.screenshot(path=str(OUT / "ui_owl.png"), full_page=True)
 
         # 2. 原版 vs 改良版
         page.get_by_role("tab", name="原版 vs 改良版").click()

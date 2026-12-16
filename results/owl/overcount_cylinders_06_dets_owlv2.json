@@ -1,0 +1,185 @@
+{
+  "1": {
+    "counted": 442,
+    "正確": 431,
+    "誤判": 6,
+    "重複": 5,
+    "detail": [
+      {
+        "track": 34,
+        "type": "誤判",
+        "frames": 7
+      },
+      {
+        "track": 70,
+        "type": "誤判",
+        "frames": 21
+      },
+      {
+        "track": 144,
+        "type": "重複",
+        "gt": 513,
+        "frames": 21
+      },
+      {
+        "track": 146,
+        "type": "重複",
+        "gt": 512,
+        "frames": 19
+      },
+      {
+        "track": 176,
+        "type": "誤判",
+        "frames": 8
+      },
+      {
+        "track": 206,
+        "type": "重複",
+        "gt": 569,
+        "frames": 19
+      },
+      {
+        "track": 229,
+        "type": "重複",
+        "gt": 590,
+        "frames": 17
+      },
+      {
+        "track": 278,
+        "type": "誤判",
+        "frames": 13
+      },
+      {
+        "track": 361,
+        "type": "誤判",
+        "frames": 6
+      },
+      {
+        "track": 383,
+        "type": "重複",
+        "gt": 737,
+        "frames": 15
+      },
+      {
+        "track": 443,
+        "type": "誤判",
+        "frames": 22
+      }
+    ]
+  },
+  "4": {
+    "counted": 439,
+    "正確": 431,
+    "誤判": 3,
+    "重複": 5,
+    "detail": [
+      {
+        "track": 37,
+        "type": "誤判",
+        "frames": 1
+      },
+      {
+        "track": 72,
+        "type": "誤判",
+        "frames": 4
+      },
+      {
+        "track": 143,
+        "type": "重複",
+        "gt": 513,
+        "frames": 5
+      },
+      {
+        "track": 145,
+        "type": "重複",
+        "gt": 512,
+        "frames": 4
+      },
+      {
+        "track": 203,
+        "type": "重複",
+        "gt": 569,
+        "frames": 4
+      },
+      {
+        "track": 206,
+        "type": "誤判",
+        "frames": 4
+      },
+      {
+        "track": 226,
+        "type": "重複",
+        "gt": 590,
+        "frames": 4
+      },
+      {
+        "track": 376,
+        "type": "重複",
+        "gt": 737,
+        "frames": 3
+      }
+    ]
+  },
+  "8": {
+    "counted": 435,
+    "正確": 425,
+    "誤判": 6,
+    "重複": 4,
+    "detail": [
+      {
+        "track": 7,
+        "type": "誤判",
+        "frames": 1
+      },
+      {
+        "track": 25,
+        "type": "誤判",
+        "frames": 1
+      },
+      {
+        "track": 72,
+        "type": "誤判",
+        "frames": 2
+      },
+      {
+        "track": 146,
+        "type": "重複",
+        "gt": 512,
+        "frames": 1
+      },
+      {
+        "track": 177,
+        "type": "誤判",
+        "frames": 1
+      },
+      {
+        "track": 203,
+        "type": "重複",
+        "gt": 570,
+        "frames": 1
+      },
+      {
+        "track": 207,
+        "type": "誤判",
+        "frames": 1
+      },
+      {
+        "track": 273,
+        "type": "重複",
+        "gt": 636,
+        "frames": 1
+      },
+      {
+        "track": 324,
+        "type": "誤判",
+        "frames": 2
+      },
+      {
+        "track": 373,
+        "type": "重複",
+        "gt": 737,
+        "frames": 1
+      }
+    ]
+  }
+}

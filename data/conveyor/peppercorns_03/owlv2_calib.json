@@ -1,0 +1,14 @@
+{
+  "model": "owlv2-b16",
+  "prompts": [
+    "a peppercorn",
+    "a photo of a peppercorn",
+    "a small round seed"
+  ],
+  "calib_frames": 127,
+  "best_f1_threshold": 0.01182,
+  "F1": 0.9204265786638142,
+  "P": 0.8904761904761904,
+  "R": 0.9524617996604414,
+  "scale": 50.76142131979695
+}

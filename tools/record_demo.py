@@ -65,6 +65,13 @@ def smooth_scroll(page, y, ms=1200):
     page.wait_for_timeout(ms)
 
 
+def set_slider(page, label, value):
+    inp = page.get_by_label(label, exact=False).locator("xpath=ancestor::div[contains(@class,'block')][1]//input[@type='number']").first
+    inp.fill(str(value))
+    inp.press("Enter")
+    page.wait_for_timeout(400)
+
+
 def record(raw_dir):
     clock = Clock()
     with sync_playwright() as p:
@@ -93,6 +100,25 @@ def record(raw_dir):
         cap(page, "計數事件表：每次計數附可信度（確定／待確認＋原因）；異常警示：工件接觸、滯留卡料", 5)
         smooth_scroll(page, 0, 1200)
 
+        # 1b. 開放詞彙（延續期中 Owl_Sam）：OWLv2、文字提示、每 4 幀偵測一次
+        page.get_by_label("OWLv2 開放詞彙（文字提示，零樣本）").check()
+        page.wait_for_timeout(800)
+        cap(page, "延續期中專題：改用 OWLv2 開放詞彙偵測 —— 只輸入文字提示，不需標註、不需訓練", 4)
+        page.get_by_role("textbox", name="文字提示", exact=False).fill(
+            "a green cylinder|a small green plastic cylinder, a peppercorn|a small round seed")
+        cap(page, "提示兩個類別：綠色圓柱、胡椒粒（期中的提示格式：逗號分類別，| 分同義描述）", 4)
+        set_slider(page, "輸送帶速度倍率", 4)
+        set_slider(page, "最多處理幀數", 200)
+        cap(page, "OWLv2 比 YOLO 慢 7～8 倍，所以每 4 幀才偵測一次，中間交給改良版追蹤", 4)
+        page.get_by_role("button", name="開始監控").click()
+        cap(page, "運算中（影片快轉）")
+        wait_fast(page, clock, "() => [...document.querySelectorAll('li')].some(l => l.innerText.includes('各類別'))")
+        cap(page, "框上標出類別；類別由整條軌跡投票決定，不會逐幀跳動")
+        play_videos(page, 6)
+        smooth_scroll(page, 450, 1200)
+        cap(page, "各類別數量：綠色圓柱與胡椒粒分開統計", 4)
+        smooth_scroll(page, 0, 1000)
+
         # 2. 原版 vs 改良版
         page.get_by_role("tab", name="原版 vs 改良版").click()
         page.wait_for_timeout(800)
@@ -110,14 +136,17 @@ def record(raw_dir):
         cap(page, "實驗結果：用抽幀模擬 1～8 倍速，原版在任何速度都幾乎數不到", 5)
         smooth_scroll(page, 650, 1500)
         cap(page, "換成圓柱驗證時，發現並修正「框的形狀落後」的問題，結論相同", 5)
-        smooth_scroll(page, 1350, 1500)
+        smooth_scroll(page, 1300, 1500)
+        cap(page, "開放詞彙 OWLv2（零樣本）＋改良版追蹤：抽幀 2～6 倍時計數誤差 ≤ 3.3%", 5)
+        cap(page, "每幀都偵測反而多數：同一顆被追成兩條軌跡；間隔拉大後減少", 5)
+        smooth_scroll(page, 1950, 1500)
         cap(page, "老師指定比較：只用高信心框 vs 完整 ByteTrack（輸送帶與 MOT17）", 5)
         smooth_scroll(page, 0, 800)
 
         # 4. 系統說明
         page.get_by_role("tab", name="系統說明").click()
         page.wait_for_timeout(1200)
-        cap(page, "系統架構：偵測 → 追蹤（三項產線改良）→ 計數與可信度 → 異常警示", 5)
+        cap(page, "系統架構：偵測（自訓 YOLO／開放詞彙 OWLv2）→ 追蹤（三項產線改良）→ 計數與可信度 → 異常警示", 5)
         cap(page, "")
         page.wait_for_timeout(800)
         video = page.video.path()

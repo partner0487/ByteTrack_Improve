@@ -1,0 +1,14 @@
+{
+  "model": "owlv2-b16",
+  "prompts": [
+    "a green cylinder",
+    "a small green plastic cylinder",
+    "a cylinder"
+  ],
+  "calib_frames": 584,
+  "best_f1_threshold": 0.03085,
+  "F1": 0.9216152014009527,
+  "P": 0.8880281690140845,
+  "R": 0.9578427649069502,
+  "scale": 19.448946515397083
+}

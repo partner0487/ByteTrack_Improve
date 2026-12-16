@@ -38,6 +38,8 @@ __pycache__/
 !/results/cylinders_06_yolo/
 !/results/gt_validation.json
 !/results/yolo_mix_test.json
+!/results/owl/
+/results/owl/*.log
 !/results/mot17/
 /results/mot17/*
 !/results/mot17/mot17_val.csv

@@ -11,6 +11,9 @@ ultralytics==8.4.239
 gradio==6.33.0
 gradio_client==2.7.2
 imageio-ffmpeg==0.8.2
+# 開放詞彙偵測（OWLv2）；5.10 同時相容 torch 2.5 與 gradio 需要的 huggingface-hub 1.x
+transformers==5.10.0
+huggingface-hub==1.33.0
 # 只有重跑 MOT17 偵測（src/detect/yolox_mot17.py，使用 ByteTrack 官方 YOLOX）才需要：
 loguru==0.8.0
 pycocotools==2.0.11

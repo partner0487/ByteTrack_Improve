@@ -1,0 +1,11 @@
+{
+  "seq": "data/conveyor/cylinders_06",
+  "out": "results/owl/cylinders_06",
+  "skips": "1,2,3,4,6,8",
+  "bands": "0,80",
+  "drops": "0",
+  "jitter": 0.3,
+  "seed": 0,
+  "dets": "dets_owlv2.txt",
+  "start": 1751
+}
