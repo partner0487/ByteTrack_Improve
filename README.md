@@ -1,0 +1,71 @@
+# 產線多物件追蹤監控系統（ByteTrack 輸送帶改良）
+
+智慧加工系統期末專題｜主題七：多物件追蹤之智慧產線視覺監控系統
+
+原版 ByteTrack 在真實高速輸送帶（光學分選機錄影，192.9 fps）上，相鄰兩幀的框幾乎不重疊（IoU≈0.03），172 顆胡椒粒只數到 1 顆。本專題加入**輸送帶速度先驗**與**中心距離匹配**，原速～6 倍速的計數誤差降到 ≤ 1.2%，並整合計數可信度標記、異常警示與 Gradio 介面。
+
+## 安裝
+```bash
+git clone --recursive https://github.com/partner0487/ByteTrack_Improve.git
+cd ByteTrack_Improve
+conda create -n bytetrack python=3.10 -y
+conda activate bytetrack
+pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu124
+pip install -r requirements.txt
+```
+第三方程式碼以 git submodule 放在 `third_party/`：ByteTrack 官方（MIT）、TrackEval（MIT）。如果 clone 時沒加 `--recursive`，請執行 `git submodule update --init`。
+
+## 執行介面
+```bash
+python -m src.app.app        # 開 http://127.0.0.1:7860
+```
+需要 `weights/conveyor_yolo11s.pt` 與 `data/zenodo_tablesort/<錄影>/`（見下方資料）。
+
+## 資料
+| 資料 | 取得方式 | 放置位置 |
+|---|---|---|
+| Zenodo Tablesort 胡椒粒第 3 段 | https://doi.org/10.5281/zenodo.5138524（CC BY 4.0，2.4 GB，zip 為 Deflate64，請用 7-Zip 解） | `data/zenodo_tablesort/peppercorns_03/*.png` |
+| Zenodo Tablesort 圓柱第 6 段 | https://doi.org/10.5281/zenodo.5142705（10.9 GB） | `data/zenodo_tablesort/cylinders_06/*.png` |
+| 作者軌跡 CSV | https://doi.org/10.5281/zenodo.5506551 | `data/zenodo_tablesort/` |
+| MOT17 | https://motchallenge.net/data/MOT17/ | `data/MOT17/MOT17/train/` |
+| ByteTrack 消融權重 | ByteTrack README「ByteTrack_ablation」 | `weights/bytetrack_ablation.pth.tar` |
+
+Zenodo 單線下載很慢，可用 `bash tools/pdownload.sh <網址> <輸出檔> 16` 分段下載（下載後請比對頁面上的 MD5）。
+
+## 重現實驗
+兩段錄影（`peppercorns_03`、`cylinders_06`）流程相同，以下以 `<seq>` 表示。
+```bash
+# 1. 輸送帶自動標準答案（偵測框＋追蹤 ID），並和作者的軌跡比較
+python -m src.conveyor.build_gt --frames data/zenodo_tablesort/<seq> --out data/conveyor/<seq>
+python tools/gt_validation.py
+# 2. 壓力測試（抽幀 × 遮擋 × 偵測擾動 × 追蹤器設定，門檻切割偵測）
+python -m src.experiments.conveyor_bench --seq data/conveyor/peppercorns_03 --out results/peppercorns_03
+python -m src.experiments.conveyor_bench --seq data/conveyor/cylinders_06 --out results/cylinders_06 --bands 0,80 --drops 0,0.1,0.2
+# 3. 偵測器：兩段錄影前半部訓練，後半部只用來評估
+python -m src.detect.make_yolo_dataset --seqs peppercorns_03 cylinders_06 --out data/yolo_conveyor_mix
+yolo train model=yolo11s.pt data=data/yolo_conveyor_mix/data.yaml imgsz=1152 epochs=40 batch=8
+python tools/eval_yolo.py --weights weights/conveyor_yolo11s.pt
+python -m src.detect.yolo_conveyor --weights weights/conveyor_yolo11s.pt --seq <seq>
+python -m src.experiments.conveyor_bench --seq data/conveyor/peppercorns_03 --out results/peppercorns_03_yolo --dets dets_yolo.txt --start 380 --bands 0,80,160 --drops 0
+python -m src.experiments.conveyor_bench --seq data/conveyor/cylinders_06 --out results/cylinders_06_yolo --dets dets_yolo.txt --start 1751 --bands 0,80,160 --drops 0
+# 4. MOT17：只用高信心框 vs 完整 ByteTrack
+python -m src.detect.yolox_mot17
+python -m src.experiments.mot17_eval
+# 5. 圖表、並排影片、介面截圖
+python -m src.viz.make_figures
+python tools/make_compare_video.py --speed 2 --start 380 --max_frames 190 --out figures/compare_2x.mp4
+python tools/screenshot_app.py          # 需先啟動介面
+```
+
+## 程式結構
+```
+src/tracker/byte_tracker.py   ByteTrack（可切換：只用高信心框、輸送帶速度先驗、中心距離匹配、形狀採用偵測值）
+src/conveyor/                 Tablesort 讀取（Bayer→BGR）、自動標準答案
+src/detect/                   YOLO 資料集、輸送帶偵測快取、MOT17 YOLOX 偵測快取
+src/eval/metrics.py           HOTA／MOTA／IDF1（TrackEval）
+src/experiments/              輸送帶壓力測試、MOT17 評估
+src/app/                      監控流程（計數、待確認、警示）與 Gradio 介面
+src/viz/                      圖表
+docs/                         開發紀錄、架構圖（docs/diagrams/architecture.dot）
+tools/                        下載、驗證、評估、影片、截圖
+```

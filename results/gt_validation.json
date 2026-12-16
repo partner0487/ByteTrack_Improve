@@ -1,0 +1,28 @@
+{
+  "peppercorns_03": {
+    "name": "胡椒粒",
+    "ours": 182,
+    "author": 181,
+    "ours_ge3": 181,
+    "author_ge3": 180,
+    "ours_ge15": 172,
+    "author_ge15": 160,
+    "ours_median": 21.0,
+    "author_median": 21.0,
+    "ambiguous": 4,
+    "links": 3568
+  },
+  "cylinders_06": {
+    "name": "圓柱",
+    "ours": 815,
+    "author": 848,
+    "ours_ge3": 813,
+    "author_ge3": 802,
+    "ours_ge15": 807,
+    "author_ge15": 766,
+    "ours_median": 21.0,
+    "author_median": 20.0,
+    "ambiguous": 30,
+    "links": 16292
+  }
+}

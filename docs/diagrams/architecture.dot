@@ -1,0 +1,48 @@
+digraph G {
+  graph [rankdir=TB, fontname="Microsoft JhengHei", bgcolor="white", nodesep=0.35, ranksep=0.45, pad=0.2, dpi=200];
+  node  [shape=box, style="rounded,filled", fontname="Microsoft JhengHei", fontsize=13, color="#666666", fillcolor="#f5f5f5", fontcolor="#191919", penwidth=1.2, margin="0.18,0.10"];
+  edge  [fontname="Microsoft JhengHei", fontsize=11, color="#666666", fontcolor="#666666", arrowsize=0.7];
+
+  subgraph cluster_in { label="輸入"; fontsize=13; fontcolor="#191919"; color="#cccccc"; style="rounded";
+    src1 [label="Tablesort 分選機錄影\n(192.9 fps, Bayer PNG)"];
+    src2 [label="上傳影片 (mp4)"];
+  }
+  pre [label="前處理\n去馬賽克・白平衡・縮半"];
+
+  subgraph cluster_det { label="① 偵測"; fontsize=13; fontcolor="#191919"; color="#cccccc"; style="rounded";
+    yolo [label="自訓 YOLO11s\n(輸出連續信心分數)", fillcolor="#dceafb", color="#257de0"];
+    {rank=same; yolo; thr;}
+    thr  [label="門檻切割\n(傳統影像處理)"];
+  }
+
+  subgraph cluster_trk { label="② 追蹤：ByteTrack ＋ 產線改良"; fontsize=13; fontcolor="#191919"; color="#257de0"; style="rounded";
+    belt [label="輸送帶速度先驗\n(時間累積位移投票)", fillcolor="#dceafb", color="#257de0"];
+    kf   [label="Kalman 預測\n(新軌跡以輸送帶速度起始)"];
+    a1   [label="第一階段關聯\n高信心框 × 中心距離"];
+    a2   [label="第二階段關聯\n低信心框接回"];
+    belt -> kf -> a1 -> a2; {rank=same; belt; kf; a1; a2;}
+  }
+
+  subgraph cluster_app { label="③ 產線應用"; {rank=same; cnt; alm; kpi;} fontsize=13; fontcolor="#191919"; color="#cccccc"; style="rounded";
+    cnt [label="越線計數＋預測越線\n每次計數附可信度"];
+    alm [label="異常警示\n工件接觸・滯留卡料"];
+    kpi [label="產量・輸送帶速度"];
+  }
+  ui [label="Gradio 網頁介面\n監控｜原版 vs 改良版｜實驗結果", fillcolor="#fde3d3", color="#f47230"];
+
+  subgraph cluster_off { label="離線（訓練與評估）"; fontsize=13; fontcolor="#191919"; color="#cccccc"; style="rounded,dashed";
+    gt  [label="自動標準答案\n背景相減＋k-means 切割＋位移關聯"];
+    val [label="外部驗證\n作者軌跡 CSV"];
+    st  [label="壓力測試\n抽幀・遮擋・刪框 + TrackEval"];
+  }
+
+  src1 -> pre; src2 -> pre;
+  pre -> yolo; pre -> thr;
+  yolo -> belt [label="框＋分數"]; thr -> belt;
+  a2 -> cnt; a2 -> alm; a2 -> kpi;
+  cnt -> ui; alm -> ui; kpi -> ui;
+  pre -> gt [style=dashed];
+  gt -> yolo [style=dashed, label="訓練標註"];
+  val -> gt [style=dashed, dir=back];
+  gt -> st [style=dashed];
+}

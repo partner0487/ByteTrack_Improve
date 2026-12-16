@@ -1,0 +1,255 @@
+"""產線監控核心流程：影格 → 偵測 → 追蹤 → 越線計數（含「待確認」標記）→ 異常警示 → 標註影片與統計。
+
+Gradio 介面（src/app/app.py）與 Demo 影片都呼叫這裡。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Iterable
+
+import cv2
+import numpy as np
+
+from src.tracker import BYTETracker, TrackerConfig
+from src.tracker.byte_tracker import TrackState
+
+# Tablesort：全解析度每像素 0.056 mm；處理時縮成一半 → 每像素 0.112 mm
+MM_PER_PX = 0.112
+
+
+# ---------------------------------------------------------------- 偵測器
+class ThresholdDetector:
+    """背景相減＋門檻切割（自動標註用的同一套方法）。"""
+
+    def __init__(self, frames_for_bg: list[np.ndarray]):
+        from src.conveyor.build_gt import detect, segment
+        self._detect = detect
+        gray = [cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in frames_for_bg]
+        self.bg = np.median(np.stack(gray), axis=0).astype(np.float32)
+        # 單顆面積：不碰上下緣的連通區域面積中位數（多數是單顆；胡椒粒約 830、圓柱約 1340 px）
+        areas = []
+        for g in gray:
+            lab, n, area, _ = segment(g, self.bg)
+            for j in range(1, n):
+                ys = np.nonzero(lab == j)[0]
+                if area[j] >= 250 and ys.min() > 2 and ys.max() < lab.shape[0] - 3:
+                    areas.append(area[j])
+        self.unit = float(np.median(areas)) if areas else 830.0
+
+    def __call__(self, frame):
+        return self._detect(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), self.bg, self.unit)
+
+
+class YoloDetector:
+    def __init__(self, weights, conf=0.05, imgsz=1152, classes=None):
+        from ultralytics import YOLO
+        self.model = YOLO(str(weights))
+        self.conf, self.imgsz, self.classes = conf, imgsz, classes
+
+    def __call__(self, frame):
+        r = self.model.predict(frame, imgsz=self.imgsz, conf=self.conf, iou=0.6, verbose=False,
+                               classes=self.classes)[0]
+        b = r.boxes.xyxy.cpu().numpy()
+        s = r.boxes.conf.cpu().numpy()
+        return np.c_[b, s] if len(b) else np.zeros((0, 5))
+
+
+# ---------------------------------------------------------------- 設定與結果
+@dataclass
+class MonitorConfig:
+    line_y_frac: float = 0.75        # 計數線位置（畫面高度比例）
+    fps: float = 192.9               # 影片實際幀率（換算速度、產量用）
+    tracker: TrackerConfig = field(default_factory=lambda: TrackerConfig(belt_prior=True, assoc="center", shape_from_det=True))
+    touch_gap_px: float = 4.0        # 兩工件框間距小於此值視為接觸
+    stall_ratio: float = 0.3         # 速度低於輸送帶速度的此比例視為滯留
+    stall_frames: int = 10           # 連續滯留幀數門檻
+    draw_trails: int = 12            # 軌跡尾巴長度（幀）
+    mode: str = "conveyor"           # 'conveyor'：單向越線＋外推＋接觸／滯留警示；'people'：雙向越線、不發警示
+
+
+@dataclass
+class CountEvent:
+    frame: int
+    track_id: int
+    flags: list[str]
+
+    @property
+    def uncertain(self):
+        return bool(self.flags)
+
+
+@dataclass
+class MonitorResult:
+    events: list[CountEvent]
+    alerts: list[dict]
+    per_frame: list[dict]
+    belt_v: np.ndarray | None
+    frames: int
+
+
+# ---------------------------------------------------------------- 主流程
+COL_OK = (0, 170, 40)          # BGR
+COL_WARN = (0, 140, 255)
+COL_ALERT = (60, 60, 220)
+COL_TRK = (224, 125, 37)       # 藍 #257de0（BGR）
+COL_LINE = (60, 60, 60)
+
+
+def run_monitor(frames: Iterable[np.ndarray], detector: Callable, cfg: MonitorConfig,
+                writer: Callable[[np.ndarray], None] | None = None,
+                progress: Callable[[int], None] | None = None) -> MonitorResult:
+    trk = BYTETracker(cfg.tracker)
+    events: list[CountEvent] = []
+    alerts: list[dict] = []
+    per_frame: list[dict] = []
+    counted: set[int] = set()
+    last_y: dict[int, float] = {}
+    stall_run: dict[int, int] = {}
+    stalled: set[int] = set()
+    touching_active: set[tuple] = set()
+    line_y = None
+    f = 0
+
+    for f, frame in enumerate(frames, start=1):
+        H, W = frame.shape[:2]
+        line_y = H * cfg.line_y_frac if line_y is None else line_y
+        dets = detector(frame)
+        tracks = trk.update(dets)
+        v = trk.belt_velocity()
+        speed = float(np.linalg.norm(v)) if v is not None else 0.0
+
+        # ---- 越線計數（含確認前的第一個位置；確認當下回頭檢查）
+        for t in trk.all_confirmed():
+            if t.track_id in counted or len(t.history) < 2:
+                continue
+            ys = [h[2] for h in t.history]
+            crossed = any(a < line_y <= b for a, b in zip(ys[:-1], ys[1:]))
+            if cfg.mode == "people":
+                crossed = crossed or any(b < line_y <= a for a, b in zip(ys[:-1], ys[1:]))
+            predicted = False
+            if cfg.mode == "conveyor" and not crossed and t.state != TrackState.Tracked and ys[-1] < line_y and t.mean is not None \
+                    and ys[-1] + t.mean[5] >= H * 0.95:
+                crossed, predicted = True, True     # 低幀率：最後一次看到在線前，下一步已離開畫面
+            if crossed:
+                counted.add(t.track_id)
+                flags = []
+                if predicted:
+                    flags.append("外推越線")
+                if t.low_recovered:
+                    flags.append("低信心框接回")
+                if t.refound:
+                    flags.append("遺失後找回")
+                if len(t.history) <= 2:
+                    flags.append("軌跡過短")
+                events.append(CountEvent(f, t.track_id, flags))
+
+        # ---- 接觸警示：框之間距離太近（光學分選時會一起被噴走）
+        boxes = [(t.track_id, t.tlbr) for t in tracks]
+        now_touch = set()
+        for i in range(len(boxes)):
+            for j in range(i + 1, len(boxes)):
+                a, b = boxes[i][1], boxes[j][1]
+                gx = max(a[0], b[0]) - min(a[2], b[2])
+                gy = max(a[1], b[1]) - min(a[3], b[3])
+                if max(gx, gy) < cfg.touch_gap_px:
+                    now_touch.add(tuple(sorted((boxes[i][0], boxes[j][0]))))
+        if cfg.mode != "conveyor":
+            now_touch = set()
+        for pair in now_touch - touching_active:
+            alerts.append({"frame": f, "type": "工件接觸", "ids": list(pair)})
+        touching_active = now_touch
+
+        # ---- 滯留／卡料：沿輸送帶方向的速度遠低於輸送帶速度
+        if speed > 1 and cfg.mode == "conveyor":
+            u = v / speed
+            for t in tracks:
+                c = t.center
+                proj = float(np.dot(c, u))
+                if t.track_id in last_y:
+                    sp = proj - last_y[t.track_id]
+                    stall_run[t.track_id] = stall_run.get(t.track_id, 0) + 1 if sp < cfg.stall_ratio * speed else 0
+                    if stall_run[t.track_id] >= cfg.stall_frames and t.track_id not in stalled:
+                        stalled.add(t.track_id)
+                        alerts.append({"frame": f, "type": "滯留／卡料", "ids": [t.track_id]})
+                last_y[t.track_id] = proj
+
+        per_frame.append({"frame": f, "n_dets": int(len(dets)), "n_tracks": len(tracks),
+                          "count": len(events), "uncertain": sum(e.uncertain for e in events),
+                          "belt_mm_s": speed * MM_PER_PX * cfg.fps})
+
+        if writer is not None:
+            writer(draw(frame, tracks, trk, line_y, events, now_touch, stalled, speed, cfg))
+        if progress is not None:
+            progress(f)
+
+    return MonitorResult(events, alerts, per_frame, trk.belt_velocity(), f)
+
+
+def draw(frame, tracks, trk, line_y, events, touching, stalled, speed, cfg):
+    im = frame.copy()
+    H, W = im.shape[:2]
+    cv2.line(im, (0, int(line_y)), (W, int(line_y)), COL_LINE, 2, cv2.LINE_AA)
+    touch_ids = {i for p in touching for i in p}
+    flagged = {e.track_id for e in events if e.uncertain}
+    counted = {e.track_id for e in events}
+    for t in tracks:
+        x1, y1, x2, y2 = map(int, t.tlbr)
+        col = COL_ALERT if (t.track_id in stalled or t.track_id in touch_ids) else \
+            COL_WARN if t.track_id in flagged else COL_OK if t.track_id in counted else COL_TRK
+        hist = [(int(h[1]), int(h[2])) for h in t.history[-cfg.draw_trails:]]
+        for p, q in zip(hist[:-1], hist[1:]):
+            cv2.line(im, p, q, col, 2, cv2.LINE_AA)
+        cv2.rectangle(im, (x1, y1), (x2, y2), col, 2, cv2.LINE_AA)
+        cv2.putText(im, str(t.track_id), (x1, max(12, y1 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, col, 2, cv2.LINE_AA)
+    n, u = len(events), sum(e.uncertain for e in events)
+    belt = f"{speed * MM_PER_PX * cfg.fps / 1000:.2f} m/s" if speed > 0 else "n/a"
+    panel = f"count {n}  (check {u})   belt {belt}"
+    # 資訊列畫在底部（Gradio 影片元件的標籤會蓋住畫面上緣）
+    cv2.rectangle(im, (0, H - 34), (W, H), (255, 255, 255), -1)
+    cv2.putText(im, panel, (10, H - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (25, 25, 25), 2, cv2.LINE_AA)
+    return im
+
+
+# ---------------------------------------------------------------- 讀取來源
+def iter_video(path, max_frames=None):
+    cap = cv2.VideoCapture(str(path))
+    i = 0
+    while True:
+        ok, fr = cap.read()
+        if not ok or (max_frames and i >= max_frames):
+            break
+        i += 1
+        yield fr
+    cap.release()
+
+
+def iter_tablesort(folder, start=1, step=1, max_frames=None):
+    from src.conveyor.frames import list_frames, load_frame
+    paths = list_frames(folder)[start - 1::step]
+    if max_frames:
+        paths = paths[:max_frames]
+    for p in paths:
+        yield load_frame(p)
+
+
+class VideoWriter:
+    """cv2.VideoWriter 不支援中文路徑：先寫到暫存資料夾，close() 時再搬到目標位置。"""
+
+    def __init__(self, path, fps, size):
+        import tempfile
+        self.path = Path(path)
+        fd, tmp = tempfile.mkstemp(suffix=self.path.suffix or ".mp4")
+        import os
+        os.close(fd)
+        self.tmp = Path(tmp)
+        self.w = cv2.VideoWriter(str(self.tmp), cv2.VideoWriter_fourcc(*"mp4v"), fps, size)
+
+    def __call__(self, im):
+        self.w.write(im)
+
+    def close(self):
+        import shutil
+        self.w.release()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(self.tmp), str(self.path))

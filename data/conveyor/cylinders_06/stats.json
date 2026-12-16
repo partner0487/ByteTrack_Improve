@@ -1,0 +1,15 @@
+{
+  "frames": 3500,
+  "boxes": 17107,
+  "tracks": 815,
+  "track_len_median": 21.0,
+  "track_len_min": 2,
+  "track_len_max": 24,
+  "belt_velocity_px_per_frame": [
+    0.0,
+    39.5
+  ],
+  "object_size_median_px": 61.0,
+  "unit_area_px": 1339.0,
+  "ambiguous_gate_events": 30
+}

@@ -1,0 +1,6 @@
+[submodule "third_party/ByteTrack"]
+	path = third_party/ByteTrack
+	url = https://github.com/ifzhang/ByteTrack.git
+[submodule "third_party/TrackEval"]
+	path = third_party/TrackEval
+	url = https://github.com/JonathonLuiten/TrackEval.git

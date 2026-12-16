@@ -1,0 +1,11 @@
+{
+  "seq": "data/conveyor/peppercorns_03",
+  "out": "results/peppercorns_03_yolo",
+  "skips": "1,2,3,4,6,8",
+  "bands": "0,80,160",
+  "drops": "0",
+  "jitter": 0.3,
+  "seed": 0,
+  "dets": "dets_yolo.txt",
+  "start": 380
+}

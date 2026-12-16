@@ -1,0 +1,18 @@
+# Python 3.10；torch 請先依 CUDA 版本安裝：
+#   pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu124
+numpy==1.26.4
+scipy==1.15.3
+opencv-python==4.11.0.86
+lapx==0.13.1
+pandas==2.3.3
+matplotlib==3.10.9
+pillow==12.3.0
+ultralytics==8.4.239
+gradio==6.33.0
+gradio_client==2.7.2
+imageio-ffmpeg==0.8.2
+# 只有重跑 MOT17 偵測（src/detect/yolox_mot17.py，使用 ByteTrack 官方 YOLOX）才需要：
+loguru==0.8.0
+pycocotools==2.0.11
+thop==0.1.1.post2209072238
+tabulate==0.10.0

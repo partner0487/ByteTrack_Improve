@@ -1,0 +1,49 @@
+# 白名單：只上傳程式碼、權重、實驗結果與輸送帶標準答案；報告、簡報、原始資料不上傳
+/*
+!/.gitignore
+!/.gitmodules
+!/README.md
+!/requirements.txt
+!/src/
+!/tools/
+!/docs/
+!/figures/
+!/weights/
+!/results/
+!/data/
+!/third_party/
+
+__pycache__/
+*.pyc
+
+# 報告與簡報相關
+/docs/*
+!/docs/dev_log.md
+!/docs/diagrams/
+/tools/build_report.py
+/tools/build_ppt.py
+/tools/render_preview.py
+/tools/package.py
+/tools/compare_yolo26.py
+
+# 權重：只放自訓模型（ByteTrack 官方權重 757 MB 請依 README 下載）
+/weights/*
+!/weights/conveyor_yolo11s.pt
+
+# 實驗結果
+/results/*
+!/results/peppercorns_03/
+!/results/peppercorns_03_yolo/
+!/results/cylinders_06/
+!/results/cylinders_06_yolo/
+!/results/gt_validation.json
+!/results/yolo_mix_test.json
+!/results/mot17/
+/results/mot17/*
+!/results/mot17/mot17_val.csv
+
+# 資料：只放輸送帶自動標準答案與偵測快取（原始錄影與 MOT17 依 README 下載）
+/data/*
+!/data/conveyor/
+/data/conveyor/*/vis/
+/data/conveyor/*/dets_yolo26.txt
