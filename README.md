@@ -35,6 +35,7 @@ pip install -r requirements.txt
 
 ## 執行介面
 ```bash
+conda activate bytetrack
 python -m src.app.app        # 開 http://127.0.0.1:7860
 ```
 需要 `weights/conveyor_yolo11s.pt` 與 `data/zenodo_tablesort/<錄影>/`（見下方資料）。
@@ -54,6 +55,7 @@ Zenodo 單線下載很慢，可用 `bash tools/pdownload.sh <網址> <輸出檔>
 ## 重現實驗
 兩段錄影（`peppercorns_03`、`cylinders_06`）流程相同，以下以 `<seq>` 表示。
 ```bash
+conda activate bytetrack
 # 1. 輸送帶自動標準答案（偵測框＋追蹤 ID），並和作者的軌跡比較
 python -m src.conveyor.build_gt --frames data/zenodo_tablesort/<seq> --out data/conveyor/<seq>
 python tools/gt_validation.py
