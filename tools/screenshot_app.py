@@ -1,6 +1,8 @@
-"""自動操作 Gradio 介面並截圖（報告「功能截圖」用）。先啟動 python -m src.app.app。
+"""自動操作 Gradio 介面並截圖（報告、README 的「功能截圖」用）。先啟動 python -m src.app.app。
 
 用法：python tools/screenshot_app.py
+輸出 figures/ui/：ui_monitor（輸送帶監控）、ui_compare（原版 vs 改良版）、ui_midterm（期中 vs 期末）、
+ui_people（行人）、ui_results（實驗結果）
 """
 from pathlib import Path
 
@@ -12,19 +14,29 @@ URL = "http://127.0.0.1:7860/"
 
 
 def seek(page, t):
-    """影片跳到第 t 秒並暫停（預設停在第 1 幀，還沒開始計數）。"""
-    page.evaluate("""t => Promise.all([...document.querySelectorAll('video')].filter(v => v.src).map(v =>
+    """所有影片跳到第 t 秒並暫停。"""
+    page.evaluate("""t => Promise.all([...document.querySelectorAll('video')].filter(v => v.src && v.offsetParent).map(v =>
         new Promise(res => { v.pause(); v.addEventListener('seeked', res, {once: true});
                              v.currentTime = Math.min(t, (v.duration || t) - 0.1); })))""", t)
     page.wait_for_timeout(800)
 
 
-def set_slider(page, label, value):
-    """Gradio 滑桿旁的數字輸入框。"""
-    inp = page.get_by_label(label, exact=False).locator("xpath=ancestor::div[contains(@class,'block')][1]//input[@type='number']").first
-    inp.fill(str(value))
-    inp.press("Enter")
-    page.wait_for_timeout(300)
+def pick_scene(page, name, nth=0):
+    page.get_by_label("範例場景").nth(nth).click()
+    page.get_by_role("option", name=name).click()
+    page.wait_for_timeout(600)
+
+
+def wait_h3(page, text, n=1, timeout=900000):
+    """等到畫面上（可見的）標題含 text 的有 n 個。"""
+    page.wait_for_function("""([t, n]) => [...document.querySelectorAll('h3')]
+        .filter(h => h.offsetParent && h.innerText.includes(t)).length >= n""", arg=[text, n], timeout=timeout)
+    page.wait_for_timeout(3000)
+
+
+def clear_h3(page):
+    """把舊結果標題清掉，避免等待條件被上一輪的結果滿足。"""
+    page.evaluate("() => document.querySelectorAll('h3').forEach(h => h.innerText = '')")
 
 
 def main():
@@ -33,49 +45,42 @@ def main():
         b = p.chromium.launch(channel="msedge", headless=True)
         page = b.new_page(viewport={"width": 1600, "height": 1000}, device_scale_factor=1.5)
         page.goto(URL)
-        page.wait_for_selector("text=開始監控")
+        page.get_by_role("button", name="開始", exact=True).wait_for()
 
-        # 1. 產線監控：預設（自訓 YOLO、改良版、原速、400 幀）
-        page.get_by_role("button", name="開始監控").click()
-        page.wait_for_selector("text=計數事件", timeout=10000)
-        page.wait_for_function("() => [...document.querySelectorAll('h3')].some(h => h.innerText.includes('計數'))",
-                               timeout=600000)
-        page.wait_for_timeout(3000)
+        # 1. 監控：輸送帶・胡椒粒（自訓 YOLO11s、改良版、原速）
+        page.get_by_role("button", name="開始", exact=True).click()
+        wait_h3(page, "計數")
         seek(page, 12.0)
         page.screenshot(path=str(OUT / "ui_monitor.png"), full_page=True)
 
-        # 1b. 開放詞彙：OWLv2、圓柱錄影、兩個類別的提示、偵測間隔 4
-        page.get_by_label("範例錄影").first.click()
-        page.get_by_role("option", name="cylinders_06").click()
-        page.get_by_label("OWLv2 開放詞彙（文字提示，零樣本）").check()
-        page.wait_for_timeout(500)
-        box = page.get_by_role("textbox", name="文字提示", exact=False)
-        box.fill("a green cylinder|a small green plastic cylinder, a peppercorn|a small round seed")
-        set_slider(page, "輸送帶速度倍率", 4)
-        set_slider(page, "最多處理幀數", 200)
-        page.get_by_role("button", name="開始監控").click()
-        page.wait_for_function("() => [...document.querySelectorAll('li')].some(l => l.innerText.includes('各類別'))",
-                               timeout=600000)
-        page.wait_for_timeout(3000)
-        seek(page, 3.0)
-        page.screenshot(path=str(OUT / "ui_owl.png"), full_page=True)
+        # 2. 監控：行人（商店門口）
+        pick_scene(page, "行人・商店門口（MOT17-09）")
+        clear_h3(page)
+        page.get_by_role("button", name="開始", exact=True).click()
+        wait_h3(page, "越線人次")
+        seek(page, 6.0)
+        page.screenshot(path=str(OUT / "ui_people.png"), full_page=True)
 
-        # 2. 原版 vs 改良版
-        page.get_by_role("tab", name="原版 vs 改良版").click()
-        page.get_by_role("button", name="比較").click()
-        page.wait_for_function("() => [...document.querySelectorAll('strong')].filter(s => s.innerText.includes('ByteTrack') || s.innerText.includes('改良版')).length >= 2",
-                               timeout=900000)
-        page.wait_for_timeout(3000)
+        # 3. 比較：輸送帶・胡椒粒，2 倍速
+        page.get_by_role("tab", name="比較").click()
+        page.wait_for_timeout(800)
+        page.get_by_role("button", name="比較", exact=True).click()
+        wait_h3(page, "計數", 2)
         seek(page, 5.0)
         page.screenshot(path=str(OUT / "ui_compare.png"), full_page=True)
 
-        # 3. 實驗結果、系統說明
+        # 4. 比較：期中影片（期中逐幀計數 vs 期末追蹤）
+        pick_scene(page, "螺絲掉落（期中專題影片）", nth=1)
+        clear_h3(page)
+        page.get_by_role("button", name="比較", exact=True).click()
+        wait_h3(page, "最後一幀追蹤中")
+        seek(page, 6.0)
+        page.screenshot(path=str(OUT / "ui_midterm.png"), full_page=True)
+
+        # 5. 實驗結果
         page.get_by_role("tab", name="實驗結果").click()
         page.wait_for_timeout(2500)
         page.screenshot(path=str(OUT / "ui_results.png"), full_page=True)
-        page.get_by_role("tab", name="系統說明").click()
-        page.wait_for_timeout(1500)
-        page.screenshot(path=str(OUT / "ui_about.png"), full_page=True)
         b.close()
     print("saved", OUT)
 

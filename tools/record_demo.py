@@ -114,8 +114,8 @@ def code_pages():
     mods = [("src/conveyor/", "讀取 Tablesort 原始幀（去馬賽克、白平衡）；自動產生標準答案"),
             ("src/detect/", "偵測器：自訓 YOLO11s、OWLv2 開放詞彙（文字提示＋分數校正）"),
             ("src/tracker/", "依官方 ByteTrack 改寫，三項改良都是可切換的設定"),
-            ("src/app/pipeline.py", "每一幀：偵測 → 追蹤 → 越線計數＋可信度 → 接觸／卡料警示"),
-            ("src/app/app.py", "Gradio 網頁介面（監控、原版 vs 改良版、實驗結果）"),
+            ("src/app/pipeline.py", "Monitor 逐幀：偵測 → 追蹤 → 計數＋可信度 → 警示；PerFrameCounter：期中的逐幀計數"),
+            ("src/app/app.py", "Gradio 網頁介面（監控、比較、實驗結果）"),
             ("src/experiments/", "壓力測試：抽幀、遮擋帶、偵測擾動；TrackEval 評估")]
     rows = "".join(f'<div style="margin-bottom:16px"><div style="font:600 19px Consolas,monospace;color:#257de0">{a}</div>'
                    f'<div style="font:18px \'Microsoft JhengHei\';color:#333;margin-top:3px">{b}</div></div>' for a, b in mods)
@@ -141,7 +141,134 @@ def code_pages():
     return [p1, p2, p3]
 
 
+# ---------------------------------------------------------------- 比較時暫停、放大、箭頭說明
+ANNOT_JS = """({items, scale, focus}) => {
+  const app = document.querySelector('gradio-app') || document.body;
+  const vids = [...document.querySelectorAll('video')].filter(v => v.src && v.offsetParent);
+  const cr = app.getBoundingClientRect();
+  app.style.position = 'relative';
+  let lay = document.getElementById('demo-annot');
+  if (lay) lay.remove();
+  lay = document.createElement('div'); lay.id = 'demo-annot';
+  Object.assign(lay.style, {position: 'absolute', left: 0, top: 0, width: cr.width + 'px', height: cr.height + 'px',
+                            pointerEvents: 'none', zIndex: 9999});
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('width', cr.width); svg.setAttribute('height', cr.height);
+  svg.innerHTML = '<defs><marker id="ah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto">' +
+                  '<path d="M0,0 L10,5 L0,10 z" fill="#f2a600"/></marker></defs>';
+  lay.appendChild(svg);
+  const pts = [];
+  for (const it of items) {
+    const v = vids[it.video]; const r = v.getBoundingClientRect();
+    const s = Math.min(r.width / v.videoWidth, r.height / v.videoHeight);
+    const ox = r.left + (r.width - v.videoWidth * s) / 2 - cr.left, oy = r.top + (r.height - v.videoHeight * s) / 2 - cr.top;
+    const [x1, y1, x2, y2] = it.box.map((q, i) => i % 2 ? oy + q * s : ox + q * s);
+    const pad = 6;
+    const rc = document.createElementNS(ns, 'rect');
+    Object.entries({x: x1 - pad, y: y1 - pad, width: x2 - x1 + 2 * pad, height: y2 - y1 + 2 * pad, rx: 6,
+                    fill: 'none', stroke: '#f2a600', 'stroke-width': 4}).forEach(([k, q]) => rc.setAttribute(k, q));
+    svg.appendChild(rc);
+    const lx = (x1 + x2) / 2 + it.dx, ly = y1 - pad + it.dy;
+    const ln = document.createElementNS(ns, 'line');
+    Object.entries({x1: lx, y1: ly, x2: (x1 + x2) / 2, y2: y1 - pad - 4, stroke: '#f2a600', 'stroke-width': 4,
+                    'marker-end': 'url(#ah)'}).forEach(([k, q]) => ln.setAttribute(k, q));
+    svg.appendChild(ln);
+    const lb = document.createElement('div');
+    lb.innerHTML = it.text;
+    Object.assign(lb.style, {position: 'absolute', left: lx + 'px', top: ly + 'px', transform: 'translate(-50%, -100%)',
+      background: 'rgba(27,37,48,0.94)', color: '#fff', padding: '6px 12px', borderRadius: '7px', whiteSpace: 'nowrap', textAlign: 'center', lineHeight: '1.45',
+      font: '600 15px "Microsoft JhengHei", sans-serif', border: '2px solid #f2a600'});
+    lay.appendChild(lb);
+    pts.push([(x1 + x2) / 2, (y1 + y2) / 2 + focus]);
+  }
+  app.appendChild(lay);
+  // 放大：讓所有標註點的中心移到畫面中央
+  const cx = pts.reduce((a, p) => a + p[0], 0) / pts.length, cy = pts.reduce((a, p) => a + p[1], 0) / pts.length;
+  const tx = innerWidth / 2 - cr.left - scale * cx, ty = innerHeight / 2 - cr.top - scale * cy;
+  app.style.transformOrigin = '0 0'; app.style.transition = 'transform 0.9s ease';
+  app.style.transform = `translate(${tx}px, ${ty}px) scale(${scale})`;
+}"""
+
+UNZOOM_JS = """() => { const app = document.querySelector('gradio-app') || document.body;
+  app.style.transform = ''; const l = document.getElementById('demo-annot'); if (l) l.remove(); }"""
+
+
+def pause_at(page, t):
+    """可見的影片都跳到第 t 秒並暫停（左右同一幀）。"""
+    page.evaluate("""t => Promise.all([...document.querySelectorAll('video')].filter(v => v.src && v.offsetParent).map(v =>
+        new Promise(res => { v.pause(); v.addEventListener('seeked', res, {once: true}); v.currentTime = t; })))""", t)
+    page.wait_for_timeout(500)
+
+
+def resume(page):
+    page.evaluate(UNZOOM_JS)
+    page.wait_for_timeout(900)
+    page.evaluate("() => document.querySelectorAll('video').forEach(v => { if (v.src && v.offsetParent) v.play(); })")
+
+
+def annotate(page, items, scale=1.6, focus=0):
+    page.evaluate(ANNOT_JS, {"items": items, "scale": scale, "focus": focus})
+    page.wait_for_timeout(1000)
+
+
+def plan_targets():
+    """離線跑一次和介面相同的流程（同樣的偵測與追蹤，結果相同），找出暫停時要指的物件。"""
+    import sys
+    sys.path.insert(0, str(ROOT))
+    import numpy as np
+    import src.app.app as A
+    from src.app.pipeline import PerFrameCounter, Monitor
+
+    def iou(a, b):
+        iw = max(0, min(a[2], b[2]) - max(a[0], b[0])); ih = max(0, min(a[3], b[3]) - max(a[1], b[1]))
+        return iw * ih / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - iw * ih + 1e-9)
+
+    out = {}
+    # 輸送帶：2 倍速、300 幀；原版沒有軌跡，改良版挑一顆在畫面中段、還沒越線的
+    _, (orig, imp), _ = A.run_sides(DEMO_BELT, [{}, A.IMPROVED], 2, 300)
+    from src.conveyor.frames import list_frames, load_frame
+    H, W = load_frame(list_frames(A.SCENES[DEMO_BELT]["src"])[0]).shape[:2]
+    f = 150
+    trs = [t for t in imp.per_frame[f - 1]["tracks"] if 0.3 * H < (t[2] + t[4]) / 2 < 0.65 * H]
+    t = min(trs, key=lambda t: abs((t[1] + t[3]) / 2 - W / 2))
+    out["belt"] = dict(frame=f, box=list(t[1:]), tid=int(t[0]), orig_tracks=len(orig.per_frame[f - 1]["tracks"]),
+                       n_orig=len(orig.events), n_imp=len(imp.events))
+    # 期中影片：右邊追蹤中、左邊這一幀沒偵測到（前一幀或後一幀有）的螺絲，挑畫面前景（下半部）
+    _, (pf, mon), _ = A.run_sides(DEMO_SCREW, ["perframe", A.IMPROVED], 1, 300, A.SCREW_PROMPT)
+    best = None
+    for f in range(120, len(pf.per_frame) - 1):
+        left = pf.per_frame[f - 1]["boxes"]
+        near = pf.per_frame[f - 2]["boxes"] + pf.per_frame[f]["boxes"]
+        for t in mon.per_frame[f - 1]["tracks"]:
+            b = t[1:]
+            cx, cy, area = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2, (b[2] - b[0]) * (b[3] - b[1])
+            # 整顆在畫面內、前景（清楚）、靠近中間，標籤和放大後才看得清楚
+            if not (350 < cy < 600 and b[3] < 660 and 250 < cx < 1030 and 2500 < area < 15000):
+                continue
+            if max([iou(b, l) for l in left] or [0]) < 0.2 and max([iou(b, l) for l in near] or [0]) >= 0.5:
+                score = cy - abs(cx - 640) * 0.3
+                if best is None or score > best[0]:
+                    best = (score, f, b, int(t[0]), pf.per_frame[f - 1]["n"], mon.per_frame[f - 1]["n_tracks"])
+    _, f, b, tid, nl, nr = best
+    out["screw"] = dict(frame=f, box=list(b), tid=tid, n_left=nl, n_right=nr,
+                        jit_left=A._jitter([r["n"] for r in pf.per_frame])[1],
+                        jit_right=A._jitter([r["n_tracks"] for r in mon.per_frame])[1])
+    print("targets", out)
+    return out
+
+
+DEMO_BELT = "輸送帶・胡椒粒"
+DEMO_SCREW = "螺絲掉落（期中專題影片）"
+DEMO_PEOPLE = "行人・商店門口（MOT17-09）"
+
+
+def frame_time(f):
+    return (f - 1) / 30 + 0.012      # 標註影片以 30 fps 輸出
+
+
 def record(raw_dir):
+    targets = plan_targets()
     clock = Clock()
     with sync_playwright() as p:
         b = p.chromium.launch(channel="msedge", headless=True)
@@ -151,76 +278,92 @@ def record(raw_dir):
         clock.t0 = time.time()
         # 0. 程式說明
         page.set_content(pages[0])
-        cap(page, "程式說明：以 ByteTrack 為基礎，針對高速輸送帶改良的產線監控系統", 5)
-        cap(page, "藍色為本專題新增：輸送帶速度先驗、中心距離配對、形狀修正、計數可信度", 5)
+        cap(page, "程式說明：影格 → 偵測 → 追蹤 → 計數與警示 → 網頁介面；藍色為本專題新增", 5)
         page.set_content(pages[1])
-        cap(page, "原版的新軌跡速度是 0、框又不重疊，第二幀就配不上；先從框的位移投票估出輸送帶速度", 6)
-        cap(page, "真實位移每幀都出現、票數累積；配錯的位移每次不同、票數分散", 4)
+        cap(page, "改良一：前後幀框的位移投票，估出輸送帶速度，新軌跡用它起始", 5)
         page.set_content(pages[2])
-        cap(page, "高速時改比中心距離；形狀直接用偵測框，只濾波位置（圓柱旋轉時框才不會太寬）", 7)
+        cap(page, "改良二、三：高速時改比中心距離；框的形狀直接用偵測值", 5)
 
-        # 1. 圓柱，自訓 YOLO，改良版
+        # 1. 監控：胡椒粒
         page.goto(URL)
-        page.wait_for_selector("text=開始監控")
-        page.get_by_label("範例錄影").first.click()
-        page.wait_for_timeout(600)
-        page.get_by_role("option", name="cylinders_06").click()
-        cap(page, "功能操作：選擇圓柱錄影（Zenodo 真實分選機，192.9 fps）；自訓 YOLO11s＋改良版追蹤", 4)
-        page.get_by_role("button", name="開始監控").click()
+        page.get_by_role("button", name="開始", exact=True).wait_for()
+        cap(page, "功能操作：選範例場景就能開始，偵測器與計數方式由場景決定", 3)
+        page.get_by_role("button", name="開始", exact=True).click()
         cap(page, "偵測 → 追蹤 → 計數（運算中，影片快轉）")
-        wait_fast(page, clock, "() => [...document.querySelectorAll('h3')].some(h => h.innerText.includes('計數'))")
-        cap(page, "綠框＝已計數、藍框＝追蹤中；每個工件都有穩定的 ID")
-        play_videos(page, 7)
-        smooth_scroll(page, 700, 1500)
-        cap(page, "計數事件附可信度（確定／待確認＋原因）；異常警示：工件接觸、滯留卡料", 5)
-        smooth_scroll(page, 0, 1000)
-
-        # 1b. 開放詞彙（延續期中 Owl_Sam）：OWLv2、文字提示、每 4 幀偵測一次
-        page.get_by_label("OWLv2 開放詞彙（文字提示，零樣本）").check()
-        page.wait_for_timeout(600)
-        page.get_by_role("textbox", name="文字提示", exact=False).fill(
-            "a green cylinder|a small green plastic cylinder, a peppercorn|a small round seed")
-        cap(page, "延續期中：改用 OWLv2，只輸入文字提示（兩個類別），不需標註、不需訓練", 4)
-        set_slider(page, "輸送帶速度倍率", 4)
-        set_slider(page, "最多處理幀數", 200)
-        cap(page, "OWLv2 比較慢，每 4 幀才偵測一次，中間交給改良版追蹤", 3)
-        page.get_by_role("button", name="開始監控").click()
-        cap(page, "運算中（影片快轉）")
-        wait_fast(page, clock, "() => [...document.querySelectorAll('li')].some(l => l.innerText.includes('各類別'))")
-        smooth_scroll(page, 0, 600)
-        cap(page, "框上標出類別；類別由整條軌跡投票決定，不會逐幀跳動")
+        wait_fast(page, clock, "() => [...document.querySelectorAll('h3')].some(h => h.offsetParent && h.innerText.includes('計數'))")
+        cap(page, "綠框＝已計數、藍框＝追蹤中；下方另有計數可信度與異常警示")
         play_videos(page, 5)
-        smooth_scroll(page, 450, 1200)
-        cap(page, "各類別數量：綠色圓柱與胡椒粒分開統計", 3)
-        smooth_scroll(page, 0, 600)
 
-        # 2. 原版 vs 改良版
-        page.get_by_role("tab", name="原版 vs 改良版").click()
+        # 2. 比較：原版 vs 改良版（輸送帶）
+        page.get_by_role("tab", name="比較").click()
         page.wait_for_timeout(600)
-        cap(page, "同一段胡椒粒錄影：原版 ByteTrack vs 改良版", 2)
-        page.get_by_role("button", name="比較").click()
+        cap(page, "比較：同一段胡椒粒錄影、同一個偵測器，只換追蹤器（2 倍速）", 2)
+        page.get_by_role("button", name="比較", exact=True).click()
         cap(page, "運算中（影片快轉）")
-        wait_fast(page, clock, "() => [...document.querySelectorAll('strong')].filter(s => s.innerText.includes('ByteTrack') || s.innerText.includes('改良版')).length >= 2")
-        cap(page, "左：原版沒有任何軌跡被確認，計數為 0；右：改良版每顆都被追蹤並計數")
-        play_videos(page, 7)
-
-        # 3. 實驗結果
-        page.get_by_role("tab", name="實驗結果").click()
-        page.wait_for_timeout(1200)
-        cap(page, "實驗結果：抽幀模擬 1～8 倍速，原版在任何速度都幾乎數不到；改良版 6 倍速內誤差 ≤ 1.2%", 5)
-        smooth_scroll(page, 1300, 1500)
-        cap(page, "OWLv2 零樣本＋改良版追蹤：每 2～6 幀偵測一次時計數誤差 ≤ 3.3%", 4)
-        smooth_scroll(page, 1950, 1500)
-        cap(page, "題目指定比較：只用高信心框 vs 完整 ByteTrack（MOT17 與輸送帶）", 4)
+        wait_fast(page, clock, """() => [...document.querySelectorAll('h3')].filter(h => h.offsetParent && h.innerText.includes('計數')).length >= 2""")
         cap(page, "")
-        page.wait_for_timeout(600)
+        play_videos(page, 3)
+        tb = targets["belt"]
+        pause_at(page, frame_time(tb["frame"]))
+        cap(page, "暫停放大：同一幀、同一顆胡椒粒")
+        annotate(page, [dict(video=0, box=tb["box"], text="原版：沒有框<br>軌跡建立不起來 → 不會計數", dx=0, dy=-60),
+                        dict(video=1, box=tb["box"], text=f"改良版：ID {tb['tid']} 持續追蹤<br>越過計數線就計數", dx=0, dy=-60)],
+                 scale=1.45, focus=-50)
+        page.wait_for_timeout(4500)
+        cap(page, "相鄰兩幀的框幾乎不重疊：原版靠重疊配對而失敗，改良版靠輸送帶速度預測位置", 4)
+        resume(page)
+        cap(page, f"結果：原版計數 {tb['n_orig']} 顆，改良版計數 {tb['n_imp']} 顆", 3)
+
+        # 3. 比較：期中 vs 期末（期中影片）
+        pick_scene(page, DEMO_SCREW, nth=1)
+        cap(page, "期中 vs 期末：期中專題的螺絲影片，同一個 OWLv2 文字提示偵測器", 3)
+        page.get_by_role("button", name="比較", exact=True).click()
+        cap(page, "運算中（影片快轉）")
+        wait_fast(page, clock, """() => [...document.querySelectorAll('h3')].some(h => h.offsetParent && h.innerText.includes('最後一幀追蹤中'))""")
+        cap(page, "左：期中做法，每一幀各自偵測、各自計數；右：期末加上改良版追蹤")
+        play_videos(page, 4)
+        ts = targets["screw"]
+        pause_at(page, frame_time(ts["frame"]))
+        cap(page, "暫停放大：同一幀、同一顆螺絲")
+        annotate(page, [dict(video=0, box=ts["box"], text="期中：這一幀沒偵測到<br>數量少 1（下一幀又出現）", dx=0, dy=-70),
+                        dict(video=1, box=ts["box"], text=f"期末：追蹤器記得它（ID {ts['tid']}）<br>數量不會跳", dx=0, dy=-70)],
+                 scale=1.35, focus=-70)
+        page.wait_for_timeout(4500)
+        resume(page)
+        smooth_scroll(page, 420, 1000)
+        cap(page, f"後半段每幀數量：期中相鄰兩幀平均差 {ts['jit_left']:.2f} 個（數字一直跳），期末 {ts['jit_right']:.2f} 個", 4)
+        smooth_scroll(page, 0, 800)
+
+        # 4. 監控：行人（MOT17）
+        page.get_by_role("tab", name="監控").click()
+        page.wait_for_timeout(500)
+        pick_scene(page, DEMO_PEOPLE)
+        cap(page, "同一套追蹤也能用在行人：MOT17 商店門口，越線人次", 2)
+        page.get_by_role("button", name="開始", exact=True).click()
+        cap(page, "運算中（影片快轉）")
+        wait_fast(page, clock, "() => [...document.querySelectorAll('h3')].some(h => h.offsetParent && h.innerText.includes('越線人次'))")
+        cap(page, "越過中間的線就計一次；被遮擋後接回的軌跡標成「待確認」")
+        play_videos(page, 5)
+
+        # 5. 實驗結果
+        page.get_by_role("tab", name="實驗結果").click()
+        page.wait_for_timeout(1000)
+        cap(page, "實驗結果：原版在任何速度都幾乎數不到；改良版 6 倍速內計數誤差 ≤ 1.2%", 5)
+        cap(page, "")
+        page.wait_for_timeout(500)
         video = page.video.path()
         ctx.close()
         b.close()
     return Path(video), clock.fast
 
 
-def postprocess(raw, fast, out, speedup=8.0, max_wait=5.0):
+def pick_scene(page, name, nth=0):
+    page.get_by_label("範例場景").nth(nth).click()
+    page.get_by_role("option", name=name).click()
+    page.wait_for_timeout(700)
+
+
+def postprocess(raw, fast, out, speedup=8.0, max_wait=3.0):
     """把等待片段至少加速 speedup 倍、且每段壓到 max_wait 秒以內，其餘原速，輸出 H.264 mp4。"""
     ff = imageio_ffmpeg.get_ffmpeg_exe()
     segs, t = [], 0.0

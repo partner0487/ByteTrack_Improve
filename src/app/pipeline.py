@@ -77,7 +77,7 @@ class OwlPipelineDetector:
         self.scale = 1.0
         self.raw_thr = 0.03
 
-    def configure(self, prompt_text: str, raw_thr: float):
+    def configure(self, prompt_text: str, raw_thr: float, max_area_frac: float | None = None):
         prompts = parse_prompts(prompt_text)
         if not prompts:
             raise ValueError("請輸入至少一個文字提示")
@@ -87,9 +87,13 @@ class OwlPipelineDetector:
         self.class_names = list(prompts)
         self.raw_thr = float(raw_thr)
         self.scale = 0.6 / self.raw_thr
+        self.max_area_frac = max_area_frac   # 去掉把一整堆框成一個的大框（超過畫面此比例）
 
     def __call__(self, frame):
         d = self.owl(frame, threshold=self.raw_thr * 0.1 / 0.6)   # 只留校正後 ≥ 0.1 的框
+        if len(d) and getattr(self, "max_area_frac", None):
+            H, W = frame.shape[:2]
+            d = d[(d[:, 2] - d[:, 0]) * (d[:, 3] - d[:, 1]) <= self.max_area_frac * H * W]
         if len(d):
             d[:, 4] = np.minimum(1.0, d[:, 4] * self.scale)
         return d
@@ -105,14 +109,15 @@ def _iou_one(a, b):
 # ---------------------------------------------------------------- 設定與結果
 @dataclass
 class MonitorConfig:
-    line_y_frac: float = 0.75        # 計數線位置（畫面高度比例）
+    line_y_frac: float = 0.75        # 計數線位置（畫面高度比例；line_axis="v" 時為寬度比例）
+    line_axis: str = "h"             # "h" 水平線（上下穿越）｜"v" 垂直線（左右穿越，行人橫向走動時）
     fps: float = 192.9               # 影片實際幀率（換算速度、產量用）
     tracker: TrackerConfig = field(default_factory=lambda: TrackerConfig(belt_prior=True, assoc="center", shape_from_det=True))
     touch_gap_px: float = 4.0        # 兩工件框間距小於此值視為接觸
     stall_ratio: float = 0.3         # 速度低於輸送帶速度的此比例視為滯留
     stall_frames: int = 10           # 連續滯留幀數門檻
     draw_trails: int = 12            # 軌跡尾巴長度（幀）
-    mode: str = "conveyor"           # 'conveyor'：單向越線＋外推＋接觸／滯留警示；'people'：雙向越線、不發警示
+    mode: str = "conveyor"           # 'conveyor'／'people'／'scene'（見 Monitor）
 
 
 @dataclass
@@ -142,30 +147,48 @@ COL_OK = (0, 170, 40)          # BGR
 COL_WARN = (0, 140, 255)
 COL_ALERT = (60, 60, 220)
 COL_TRK = (224, 125, 37)       # 藍 #257de0（BGR）
+COL_CLS2 = (172, 127, 238)     # 粉 #ee7fac（BGR）：場景模式第二個類別
 COL_LINE = (60, 60, 60)
 
 
-def run_monitor(frames: Iterable[np.ndarray], detector: Callable, cfg: MonitorConfig,
-                writer: Callable[[np.ndarray], None] | None = None,
-                progress: Callable[[int], None] | None = None) -> MonitorResult:
-    trk = BYTETracker(cfg.tracker)
-    events: list[CountEvent] = []
-    alerts: list[dict] = []
-    per_frame: list[dict] = []
-    counted: set[int] = set()
-    last_y: dict[int, float] = {}
-    stall_run: dict[int, int] = {}
-    stalled: set[int] = set()
-    touching_active: set[tuple] = set()
-    votes: dict[int, dict[int, float]] = {}      # 軌跡 → {類別: 累計分數}（整條軌跡投票）
-    classes = list(getattr(detector, "class_names", None) or [])
-    line_y = None
-    f = 0
+def short_name(c: str) -> str:
+    return c if len(c) <= 12 else c.split()[-1]
 
-    for f, frame in enumerate(frames, start=1):
+
+class Monitor:
+    """逐幀處理：step(影格, 偵測框) → 追蹤、計數、警示，回傳標註後的影格；finish() 取得結果。
+
+    mode：'conveyor' 單向越線＋外推＋接觸／滯留警示；'people' 雙向越線、不發警示；
+          'scene' 不計越線，只統計畫面上正在追蹤的物件數（期中的螺絲影片）。"""
+
+    def __init__(self, cfg: MonitorConfig, classes: list[str] | None = None):
+        self.cfg = cfg
+        self.trk = BYTETracker(cfg.tracker)
+        self.classes = list(classes or [])
+        self.events: list[CountEvent] = []
+        self.alerts: list[dict] = []
+        self.per_frame: list[dict] = []
+        self.counted: set[int] = set()
+        self.last_y: dict[int, float] = {}
+        self.stall_run: dict[int, int] = {}
+        self.stalled: set[int] = set()
+        self.touching_active: set[tuple] = set()
+        self.votes: dict[int, dict[int, float]] = {}     # 軌跡 → {類別: 累計分數}（整條軌跡投票）
+        self.line_y = None
+        self.f = 0
+
+    def label_of(self, tid):
+        v = self.votes.get(tid)
+        return self.classes[max(v, key=v.get)] if self.classes and v else None
+
+    def step(self, frame, dets, render=True):
+        cfg, trk = self.cfg, self.trk
+        self.f += 1
+        f = self.f
         H, W = frame.shape[:2]
-        line_y = H * cfg.line_y_frac if line_y is None else line_y
-        dets = np.asarray(detector(frame), dtype=float)
+        self.line_y = (W if cfg.line_axis == "v" else H) * cfg.line_y_frac if self.line_y is None else self.line_y
+        line_y = self.line_y
+        dets = np.asarray(dets, dtype=float)
         if dets.ndim != 2 or dets.shape[1] < 5:
             dets = dets.reshape(-1, 5)
         tracks = trk.update(dets[:, :5] if len(dets) else np.zeros((0, 5)))
@@ -174,16 +197,16 @@ def run_monitor(frames: Iterable[np.ndarray], detector: Callable, cfg: MonitorCo
                 ious = [_iou_one(t.tlbr, d) for d in dets[:, :4]]
                 j = int(np.argmax(ious))
                 if ious[j] >= 0.5:
-                    v_t = votes.setdefault(t.track_id, {})
+                    v_t = self.votes.setdefault(t.track_id, {})
                     v_t[int(dets[j, 5])] = v_t.get(int(dets[j, 5]), 0.0) + float(dets[j, 4])
         v = trk.belt_velocity()
-        speed = float(np.linalg.norm(v)) if v is not None else 0.0
+        speed = float(np.linalg.norm(v)) if v is not None and cfg.mode == "conveyor" else 0.0
 
         # ---- 越線計數（含確認前的第一個位置；確認當下回頭檢查）
-        for t in trk.all_confirmed():
-            if t.track_id in counted or len(t.history) < 2:
+        for t in (trk.all_confirmed() if cfg.mode != "scene" else []):
+            if t.track_id in self.counted or len(t.history) < 2:
                 continue
-            ys = [h[2] for h in t.history]
+            ys = [h[1] if cfg.line_axis == "v" else h[2] for h in t.history]
             crossed = any(a < line_y <= b for a, b in zip(ys[:-1], ys[1:]))
             if cfg.mode == "people":
                 crossed = crossed or any(b < line_y <= a for a, b in zip(ys[:-1], ys[1:]))
@@ -192,7 +215,7 @@ def run_monitor(frames: Iterable[np.ndarray], detector: Callable, cfg: MonitorCo
                     and ys[-1] + t.mean[5] >= H * 0.95:
                 crossed, predicted = True, True     # 低幀率：最後一次看到在線前，下一步已離開畫面
             if crossed:
-                counted.add(t.track_id)
+                self.counted.add(t.track_id)
                 flags = []
                 if predicted:
                     flags.append("外推越線")
@@ -202,77 +225,153 @@ def run_monitor(frames: Iterable[np.ndarray], detector: Callable, cfg: MonitorCo
                     flags.append("遺失後找回")
                 if len(t.history) <= 2:
                     flags.append("軌跡過短")
-                label = None
-                if classes and votes.get(t.track_id):
-                    label = classes[max(votes[t.track_id], key=votes[t.track_id].get)]
-                events.append(CountEvent(f, t.track_id, flags, label))
+                self.events.append(CountEvent(f, t.track_id, flags, self.label_of(t.track_id)))
 
         # ---- 接觸警示：框之間距離太近（光學分選時會一起被噴走）
-        boxes = [(t.track_id, t.tlbr) for t in tracks]
         now_touch = set()
-        for i in range(len(boxes)):
-            for j in range(i + 1, len(boxes)):
-                a, b = boxes[i][1], boxes[j][1]
-                gx = max(a[0], b[0]) - min(a[2], b[2])
-                gy = max(a[1], b[1]) - min(a[3], b[3])
-                if max(gx, gy) < cfg.touch_gap_px:
-                    now_touch.add(tuple(sorted((boxes[i][0], boxes[j][0]))))
-        if cfg.mode != "conveyor":
-            now_touch = set()
-        for pair in now_touch - touching_active:
-            alerts.append({"frame": f, "type": "工件接觸", "ids": list(pair)})
-        touching_active = now_touch
+        if cfg.mode == "conveyor":
+            boxes = [(t.track_id, t.tlbr) for t in tracks]
+            for i in range(len(boxes)):
+                for j in range(i + 1, len(boxes)):
+                    a, b = boxes[i][1], boxes[j][1]
+                    gx = max(a[0], b[0]) - min(a[2], b[2])
+                    gy = max(a[1], b[1]) - min(a[3], b[3])
+                    if max(gx, gy) < cfg.touch_gap_px:
+                        now_touch.add(tuple(sorted((boxes[i][0], boxes[j][0]))))
+        for pair in now_touch - self.touching_active:
+            self.alerts.append({"frame": f, "type": "工件接觸", "ids": list(pair)})
+        self.touching_active = now_touch
 
         # ---- 滯留／卡料：沿輸送帶方向的速度遠低於輸送帶速度
         if speed > 1 and cfg.mode == "conveyor":
             u = v / speed
             for t in tracks:
-                c = t.center
-                proj = float(np.dot(c, u))
-                if t.track_id in last_y:
-                    sp = proj - last_y[t.track_id]
-                    stall_run[t.track_id] = stall_run.get(t.track_id, 0) + 1 if sp < cfg.stall_ratio * speed else 0
-                    if stall_run[t.track_id] >= cfg.stall_frames and t.track_id not in stalled:
-                        stalled.add(t.track_id)
-                        alerts.append({"frame": f, "type": "滯留／卡料", "ids": [t.track_id]})
-                last_y[t.track_id] = proj
+                proj = float(np.dot(t.center, u))
+                if t.track_id in self.last_y:
+                    sp = proj - self.last_y[t.track_id]
+                    self.stall_run[t.track_id] = self.stall_run.get(t.track_id, 0) + 1 if sp < cfg.stall_ratio * speed else 0
+                    if self.stall_run[t.track_id] >= cfg.stall_frames and t.track_id not in self.stalled:
+                        self.stalled.add(t.track_id)
+                        self.alerts.append({"frame": f, "type": "滯留／卡料", "ids": [t.track_id]})
+                self.last_y[t.track_id] = proj
 
-        per_frame.append({"frame": f, "n_dets": int(len(dets)), "n_tracks": len(tracks),
-                          "count": len(events), "uncertain": sum(e.uncertain for e in events),
-                          "belt_mm_s": speed * MM_PER_PX * cfg.fps})
+        by_cls = {}
+        if self.classes:
+            for t in tracks:
+                c = self.label_of(t.track_id)
+                if c:
+                    by_cls[c] = by_cls.get(c, 0) + 1
+        self.per_frame.append({"frame": f, "n_dets": int(len(dets)), "n_tracks": len(tracks),
+                               "count": len(self.events), "uncertain": sum(e.uncertain for e in self.events),
+                               "belt_mm_s": speed * MM_PER_PX * cfg.fps, "by_class": by_cls,
+                               "tracks": [(t.track_id, *map(float, t.tlbr)) for t in tracks]})
+        if not render:
+            return None
+        names = {t.track_id: self.label_of(t.track_id) for t in tracks} if len(self.classes) > 1 else {}
+        return draw(frame, tracks, trk, line_y, self.events, now_touch, self.stalled, speed, cfg,
+                    {k: v for k, v in names.items() if v}, self.classes)
 
+    def finish(self) -> MonitorResult:
+        return MonitorResult(self.events, self.alerts, self.per_frame, self.trk.belt_velocity(), self.f, self.classes)
+
+
+def run_monitor(frames: Iterable[np.ndarray], detector: Callable, cfg: MonitorConfig,
+                writer: Callable[[np.ndarray], None] | None = None,
+                progress: Callable[[int], None] | None = None) -> MonitorResult:
+    m = Monitor(cfg, getattr(detector, "class_names", None))
+    for frame in frames:
+        im = m.step(frame, detector(frame), render=writer is not None)
         if writer is not None:
-            names = {tid: classes[max(v, key=v.get)] for tid, v in votes.items() if v} if len(classes) > 1 else {}
-            writer(draw(frame, tracks, trk, line_y, events, now_touch, stalled, speed, cfg, names))
+            writer(im)
         if progress is not None:
-            progress(f)
+            progress(m.f)
+    return m.finish()
 
-    return MonitorResult(events, alerts, per_frame, trk.belt_velocity(), f, classes)
+
+class PerFrameCounter:
+    """期中做法：每一幀各自偵測、各自計數，不追蹤（數字會隨偵測結果跳動）。"""
+
+    def __init__(self, classes: list[str] | None = None, thr: float = 0.6):
+        self.classes = list(classes or [])
+        self.thr = thr
+        self.per_frame: list[dict] = []
+
+    def step(self, frame, dets, render=True):
+        d = np.asarray(dets, dtype=float)
+        d = d[d[:, 4] >= self.thr] if d.ndim == 2 and len(d) else np.zeros((0, 6))
+        by_cls = {}
+        for r in d:
+            c = self.classes[int(r[5])] if self.classes and d.shape[1] >= 6 else "object"
+            by_cls[c] = by_cls.get(c, 0) + 1
+        self.per_frame.append({"frame": len(self.per_frame) + 1, "n": int(len(d)), "by_class": by_cls,
+                               "boxes": [tuple(map(float, r[:4])) for r in d]})
+        if not render:
+            return None
+        im = frame.copy()
+        for r in d:
+            k = int(r[5]) if d.shape[1] >= 6 else 0
+            col = COL_TRK if k == 0 else COL_CLS2
+            x1, y1, x2, y2 = map(int, r[:4])
+            cv2.rectangle(im, (x1, y1), (x2, y2), col, 2, cv2.LINE_AA)
+            if len(self.classes) > 1:
+                cv2.putText(im, short_name(self.classes[k]), (x1, max(12, y1 - 4)), cv2.FONT_HERSHEY_SIMPLEX,
+                            0.55, col, 2, cv2.LINE_AA)
+        _panel(im, f"this frame {len(d)}" + _cls_text(by_cls, self.classes))
+        return im
 
 
-def draw(frame, tracks, trk, line_y, events, touching, stalled, speed, cfg, names=None):
+def _cls_text(by_cls, classes):
+    if len(classes) < 2:
+        return ""
+    return "  (" + ", ".join(f"{short_name(c)} {by_cls.get(c, 0)}" for c in classes) + ")"
+
+
+def _panel(im, text):
+    # 資訊列畫在底部（Gradio 影片元件的標籤會蓋住畫面上緣）
+    H, W = im.shape[:2]
+    cv2.rectangle(im, (0, H - 34), (W, H), (255, 255, 255), -1)
+    cv2.putText(im, text, (10, H - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (25, 25, 25), 2, cv2.LINE_AA)
+
+
+def draw(frame, tracks, trk, line_y, events, touching, stalled, speed, cfg, names=None, classes=()):
     im = frame.copy()
     H, W = im.shape[:2]
-    cv2.line(im, (0, int(line_y)), (W, int(line_y)), COL_LINE, 2, cv2.LINE_AA)
+    scene = cfg.mode == "scene"
+    if not scene:
+        p1, p2 = ((int(line_y), 0), (int(line_y), H)) if cfg.line_axis == "v" else ((0, int(line_y)), (W, int(line_y)))
+        cv2.line(im, p1, p2, COL_LINE, 2, cv2.LINE_AA)
     touch_ids = {i for p in touching for i in p}
     flagged = {e.track_id for e in events if e.uncertain}
     counted = {e.track_id for e in events}
+    classes = list(classes)
     for t in tracks:
         x1, y1, x2, y2 = map(int, t.tlbr)
-        col = COL_ALERT if (t.track_id in stalled or t.track_id in touch_ids) else \
-            COL_WARN if t.track_id in flagged else COL_OK if t.track_id in counted else COL_TRK
+        if scene:
+            name = (names or {}).get(t.track_id)
+            col = COL_CLS2 if (name and classes and classes.index(name) == 1) else COL_TRK
+        else:
+            col = COL_ALERT if (t.track_id in stalled or t.track_id in touch_ids) else \
+                COL_WARN if t.track_id in flagged else COL_OK if t.track_id in counted else COL_TRK
         hist = [(int(h[1]), int(h[2])) for h in t.history[-cfg.draw_trails:]]
         for p, q in zip(hist[:-1], hist[1:]):
             cv2.line(im, p, q, col, 2, cv2.LINE_AA)
         cv2.rectangle(im, (x1, y1), (x2, y2), col, 2, cv2.LINE_AA)
-        tag = str(t.track_id) + (f" {names[t.track_id].split()[-1]}" if names and t.track_id in names else "")
+        tag = str(t.track_id) + (f" {short_name(names[t.track_id])}" if names and t.track_id in names else "")
         cv2.putText(im, tag, (x1, max(12, y1 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, col, 2, cv2.LINE_AA)
-    n, u = len(events), sum(e.uncertain for e in events)
-    belt = f"{speed * MM_PER_PX * cfg.fps / 1000:.2f} m/s" if speed > 0 else "n/a"
-    panel = f"count {n}  (check {u})   belt {belt}"
-    # 資訊列畫在底部（Gradio 影片元件的標籤會蓋住畫面上緣）
-    cv2.rectangle(im, (0, H - 34), (W, H), (255, 255, 255), -1)
-    cv2.putText(im, panel, (10, H - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (25, 25, 25), 2, cv2.LINE_AA)
+    if scene:
+        by = {}
+        for t in tracks:
+            c = (names or {}).get(t.track_id)
+            if c:
+                by[c] = by.get(c, 0) + 1
+        panel = f"tracked {len(tracks)}" + _cls_text(by, classes)
+    elif cfg.mode == "people":
+        panel = f"count {len(events)}  (check {sum(e.uncertain for e in events)})"
+    else:
+        n, u = len(events), sum(e.uncertain for e in events)
+        belt = f"{speed * MM_PER_PX * cfg.fps / 1000:.2f} m/s" if speed > 0 else "n/a"
+        panel = f"count {n}  (check {u})   belt {belt}"
+    _panel(im, panel)
     return im
 
 

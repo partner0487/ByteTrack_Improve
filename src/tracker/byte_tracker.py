@@ -94,9 +94,9 @@ class STrack:
         for i, (m, c) in enumerate(zip(multi_mean, multi_cov)):
             stracks[i].mean, stracks[i].covariance = m, c
 
-    def activate(self, kf, frame_id, init_vel=None):
+    def activate(self, kf, frame_id, init_vel=None, track_id=None):
         self.kalman_filter = kf
-        self.track_id = self.next_id()
+        self.track_id = track_id if track_id is not None else self.next_id()
         self.mean, self.covariance = kf.initiate(self.tlwh_to_xyah(self._tlwh))
         if init_vel is not None:
             self.mean[4:6] = init_vel
@@ -233,6 +233,7 @@ class BYTETracker:
         self.lost_stracks: list[STrack] = []
         self.removed_stracks: list[STrack] = []
         self.frame_id = 0
+        self._next_id = 0
         self.det_thresh = self.cfg.track_thresh + 0.1
         self.max_time_lost = int(self.cfg.frame_rate / 30.0 * self.cfg.track_buffer)
         self.kalman_filter = KalmanFilter()
@@ -357,7 +358,8 @@ class BYTETracker:
             t = detections[idet]
             if t.score < self.det_thresh:
                 continue
-            t.activate(self.kalman_filter, self.frame_id, init_v)
+            self._next_id += 1      # 每個追蹤器自己從 1 編號（同一個程式裡跑多個追蹤器時 ID 不會互相影響）
+            t.activate(self.kalman_filter, self.frame_id, init_v, track_id=self._next_id)
             activated.append(t)
 
         # Step 5: 遺失太久的刪除（遮擋區內延長）

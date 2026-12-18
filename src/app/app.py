@@ -1,6 +1,11 @@
 """產線多物件追蹤監控系統 — Gradio 介面。
 
 執行：python -m src.app.app    （瀏覽器開 http://127.0.0.1:7860）
+
+選一個範例場景，偵測器與計數方式由場景決定：
+- 輸送帶（Zenodo Tablesort）：自訓 YOLO11s，越線計數＋待確認＋接觸／滯留警示
+- 螺絲掉落（期中專題影片）：OWLv2 文字提示（零樣本），統計畫面上的物件數與類別
+- 行人（MOT17）：YOLO11s COCO，越線人次
 """
 from __future__ import annotations
 
@@ -14,41 +19,37 @@ import gradio as gr
 import numpy as np
 import pandas as pd
 
-import json
-
-from src.app.pipeline import (MM_PER_PX, MonitorConfig, OwlPipelineDetector, ThresholdDetector, VideoWriter,
-                              YoloDetector, iter_tablesort, iter_video, run_monitor)
-from src.conveyor.frames import list_frames, load_frame
+from src.app.pipeline import (MM_PER_PX, Monitor, MonitorConfig, OwlPipelineDetector, PerFrameCounter, VideoWriter,
+                              YoloDetector, iter_tablesort, iter_video, parse_prompts)
 from src.tracker import TrackerConfig
 
 ROOT = Path(__file__).resolve().parents[2]
 TABLESORT = ROOT / "data" / "zenodo_tablesort"
+SAMPLES = ROOT / "data" / "samples"
 WEIGHTS = ROOT / "weights" / "conveyor_yolo11s.pt"
 NATIVE_FPS = 192.9
+IMPROVED = dict(belt_prior=True, assoc="center", shape_from_det=True)
+TRACKERS = {"改良版（輸送帶速度先驗＋中心距離）": IMPROVED, "原版 ByteTrack": {}}
+SCREW_PROMPT = "screw|a small metal screw with threads|a cam lock nut"   # 期中 Demo 的提示（OWLv2 分不出偏心輪，合成一類）
+SCREW_RAW_THR = 0.2          # OWLv2 原始分數門檻（對應 ByteTrack 新軌跡門檻 0.6）
 
-SAMPLES = {p.name: p for p in sorted(TABLESORT.iterdir()) if p.is_dir()} if TABLESORT.exists() else {}
-DEFAULT_SAMPLE = "peppercorns_03" if "peppercorns_03" in SAMPLES else next(iter(SAMPLES), None)
-TRACKERS = {
-    "改良版（輸送帶速度先驗＋中心距離）": dict(belt_prior=True, assoc="center", shape_from_det=True),
-    "原版 ByteTrack": dict(),
-    "改良版・只用高信心框": dict(belt_prior=True, assoc="center", shape_from_det=True, high_only=True),
+_ALL = {
+    "輸送帶・胡椒粒": dict(kind="conveyor", src=TABLESORT / "peppercorns_03"),
+    "輸送帶・圓柱": dict(kind="conveyor", src=TABLESORT / "cylinders_06"),
+    "螺絲掉落（期中專題影片）": dict(kind="scene", src=SAMPLES / "screws_falling.mp4"),
+    "行人・街道（MOT17-02）": dict(kind="people", src=SAMPLES / "MOT17-02_people.mp4", line=0.5, axis="v"),
+    "行人・廣場俯視（MOT17-04）": dict(kind="people", src=SAMPLES / "MOT17-04_people.mp4", line=0.5, axis="h"),
+    "行人・商店門口（MOT17-09）": dict(kind="people", src=SAMPLES / "MOT17-09_people.mp4", line=0.5, axis="v"),
 }
-DETECTORS = ["自訓 YOLO11s（工件）", "OWLv2 開放詞彙（文字提示，零樣本）", "門檻切割（傳統影像處理）",
-             "YOLO11s COCO（行人：作業區人流）"]
-# 開放詞彙：預設提示（期中 Owl_Sam 格式：逗號分隔類別、'|' 分隔同義描述）
-DEFAULT_PROMPTS = {
-    "peppercorns_03": "a peppercorn|a photo of a peppercorn|a small round seed",
-    "cylinders_06": "a green cylinder|a small green plastic cylinder|a cylinder",
+SCENES = {k: v for k, v in _ALL.items() if v["src"].exists()}
+DEFAULT = next(iter(SCENES))
+COMPARE_NOTE = {
+    "conveyor": "**原版 ByteTrack vs 改良版**：同一段錄影、同一個偵測器，只換追蹤器。速度倍率調高，差距更明顯。",
+    "scene": "**期中 vs 期末**：同一段期中影片、同一個 OWLv2 偵測器。左邊是期中做法（每幀各自偵測、各自計數），"
+             "右邊加上改良版追蹤（同一個物件保持同一個 ID，類別由整條軌跡投票）。",
+    "people": "**只用高信心框 vs 完整 ByteTrack**（題目指定的比較）：同一段行人影片、同一個偵測器，"
+              "右邊多了用低信心框（遮擋、模糊時）接回軌跡的第二階段。",
 }
-
-
-def owl_defaults(sample):
-    """預設提示與原始分數門檻（有校正檔就用前半段最佳 F1 門檻）。"""
-    prompt = DEFAULT_PROMPTS.get(sample, "a small object")
-    calib = ROOT / "data" / "conveyor" / str(sample) / "owlv2_calib.json"
-    thr = json.loads(calib.read_text(encoding="utf-8"))["best_f1_threshold"] if calib.exists() else 0.03
-    return prompt, round(float(thr), 3)
-
 _cache: dict = {}
 
 
@@ -60,93 +61,131 @@ def to_h264(src: Path) -> str:
     return str(out)
 
 
-def get_detector(name, sample_frames, prompt="", owl_thr=0.03):
-    if name.startswith("OWLv2"):
-        if "owl" not in _cache:
-            _cache["owl"] = OwlPipelineDetector()
-        _cache["owl"].configure(prompt, owl_thr)
-        return _cache["owl"]
-    if name.startswith("自訓"):
+def detector_for(kind, prompt):
+    if kind == "conveyor":
         if "yolo" not in _cache:
             _cache["yolo"] = YoloDetector(WEIGHTS)
         return _cache["yolo"]
-    if name.startswith("YOLO11s COCO"):
+    if kind == "people":
         if "coco" not in _cache:
             _cache["coco"] = YoloDetector("yolo11s.pt", conf=0.1, imgsz=1280, classes=[0])
         return _cache["coco"]
-    return ThresholdDetector(sample_frames)
+    if "owl" not in _cache:
+        _cache["owl"] = OwlPipelineDetector()
+    if not parse_prompts(prompt or ""):
+        raise gr.Error("請輸入至少一個文字提示（英文）")
+    _cache["owl"].configure(prompt, SCREW_RAW_THR, max_area_frac=0.25)
+    return _cache["owl"]
 
 
-def source_frames(sample, upload, speed, max_frames):
-    """回傳 (影格迭代器工廠, 實際 fps, 用來建背景的影格)。"""
-    if upload:
-        cap = cv2.VideoCapture(upload)
-        fps = cap.get(cv2.CAP_PROP_FPS) or 30
-        cap.release()
-        bg = [f for i, f in enumerate(iter_video(upload, 300)) if i % 10 == 0]
-        return (lambda: (f for i, f in enumerate(iter_video(upload)) if i % speed == 0 and i // speed < max_frames)), \
-            fps / speed, bg
-    folder = SAMPLES[sample]
-    paths = list_frames(folder)
-    bg = [load_frame(paths[i]) for i in range(0, len(paths), max(1, len(paths) // 40))]
-    return (lambda: iter_tablesort(folder, step=speed, max_frames=max_frames)), NATIVE_FPS / speed, bg
+def frames_for(scene, speed, max_frames):
+    """回傳 (影格迭代器, fps, 幀數上限)。"""
+    sc = SCENES[scene]
+    if sc["kind"] == "conveyor":
+        return iter_tablesort(sc["src"], step=speed, max_frames=max_frames), NATIVE_FPS / speed, max_frames
+    cap = cv2.VideoCapture(str(sc["src"]))
+    fps, n = cap.get(cv2.CAP_PROP_FPS) or 30, int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    cap.release()
+    return iter_video(sc["src"], max_frames), fps, min(n, max_frames)
 
 
-def monitor(sample, upload, detector_name, tracker_name, speed, line_frac, max_frames, prompt="", owl_thr=0.03,
-            progress=gr.Progress()):
-    speed, max_frames = int(speed), int(max_frames)
-    make_iter, fps, bg = source_frames(sample, upload, speed, max_frames)
-    try:
-        det = get_detector(detector_name, bg, prompt, owl_thr)
-    except ValueError as e:
-        raise gr.Error(str(e))
-    opts = dict(TRACKERS[tracker_name])
-    people = detector_name.startswith("YOLO11s COCO")
-    if people:
-        opts = {}  # 行人沒有共同運動方向，用原版設定
-    cfg = MonitorConfig(line_y_frac=line_frac, fps=fps, tracker=TrackerConfig(frame_rate=fps, **opts),
-                        mode="people" if people else "conveyor")
-    first = next(make_iter())
-    tmp = Path(tempfile.mkdtemp()) / "raw.mp4"
-    w = VideoWriter(tmp, 30, (first.shape[1], first.shape[0]))
-    res = run_monitor(make_iter(), det, cfg, writer=w,
-                      progress=lambda f: progress(min(f / max_frames, 1.0), desc=f"處理第 {f} 幀"))
-    w.close()
-    video = to_h264(tmp)
+def make_cfg(scene, fps, tracker_opts):
+    sc = SCENES[scene]
+    return MonitorConfig(line_y_frac=sc.get("line", 0.75), line_axis=sc.get("axis", "h"), fps=fps, mode=sc["kind"],
+                         tracker=TrackerConfig(frame_rate=fps, **tracker_opts))
 
-    n = len(res.events)
-    unc = [e for e in res.events if e.uncertain]
+
+def run_sides(scene, sides, speed=1, max_frames=400, prompt="", progress=None):
+    """讀一次影格、偵測一次，同時餵給每一邊（追蹤器或期中的逐幀計數），各自輸出標註影片。"""
+    kind = SCENES[scene]["kind"]
+    det = detector_for(kind, prompt)
+    frames, fps, total = frames_for(scene, int(speed), int(max_frames))
+    classes = list(getattr(det, "class_names", []) or []) if kind == "scene" else []
+    workers = [PerFrameCounter(classes) if s == "perframe" else Monitor(make_cfg(scene, fps, s), classes) for s in sides]
+    writers = []
+    for i, fr in enumerate(frames, start=1):
+        if not writers:
+            writers = [VideoWriter(Path(tempfile.mkdtemp()) / "raw.mp4", 30, (fr.shape[1], fr.shape[0])) for _ in sides]
+        dets = det(fr)
+        for w, wr in zip(workers, writers):
+            wr(w.step(fr, dets))
+        if progress is not None:
+            progress(min(i / max(total, 1), 1.0), desc=f"處理第 {i} 幀")
+    for wr in writers:
+        wr.close()
+    return [to_h264(wr.path) for wr in writers], workers, fps
+
+
+def _jitter(series):
+    s = np.asarray(series[len(series) // 2:], dtype=float)       # 後半段（螺絲已落定）
+    return (float(s.mean()), float(np.abs(np.diff(s)).mean())) if len(s) > 1 else (0.0, 0.0)
+
+
+def stats_md(scene, w, fps):
+    kind = SCENES[scene]["kind"]
+    if isinstance(w, PerFrameCounter):
+        mean, jit = _jitter([r["n"] for r in w.per_frame])
+        last = w.per_frame[-1]
+        return (f"### 最後一幀偵測到 **{last['n']}** 個\n"
+                f"- 後半段每幀數量：平均 {mean:.1f} 個，**相鄰兩幀平均差 {jit:.2f} 個**（偵測忽有忽無，數字跟著跳）\n"
+                f"- 沒有 ID：無法知道前後幀是不是同一個物件")
+    res = w.finish()
     secs = res.frames / fps
+    if kind == "scene":
+        mean, jit = _jitter([r["n_tracks"] for r in res.per_frame])
+        last = res.per_frame[-1]
+        by = "（" + "、".join(f"{c} **{last['by_class'].get(c, 0)}**" for c in res.classes) + "）" \
+            if len(res.classes) > 1 else ""
+        return (f"### 最後一幀追蹤中 **{last['n_tracks']}** 個{by}\n"
+                f"- 後半段每幀數量：平均 {mean:.1f} 個，**相鄰兩幀平均差 {jit:.2f} 個**\n"
+                f"- 每個物件有固定 ID" + ("，類別由整條軌跡投票決定" if by else "（偵測忽略一兩幀也不會消失）"))
+    n, unc = len(res.events), sum(e.uncertain for e in res.events)
+    ids = len({t[0] for r in res.per_frame for t in r["tracks"]})
+    if kind == "people":
+        return (f"### 越線人次 **{n}**　（待確認 {unc}）\n"
+                f"- 影片長度 {secs:.1f} 秒（{res.frames} 幀）→ **{60 * n / max(secs, 1e-6):.0f} 人次/分**\n"
+                f"- 共出現 {ids} 個追蹤 ID")
     bs = [r["belt_mm_s"] for r in res.per_frame if r["belt_mm_s"] > 0]
-    belt = float(np.median(bs)) / 1000 if bs else 0   # 整段中位數（單幀估計在畫面工件少時較不穩）
+    belt = float(np.median(bs)) / 1000 if bs else 0
     alerts = Counter(a["type"] for a in res.alerts)
-    if people:
-        stats = (f"### 越線人次 **{n}**　（待確認 {len(unc)}）\n"
-                 f"- 影片長度 {secs:.2f} 秒（{res.frames} 幀，{fps:.1f} fps）→ **{60 * n / max(secs, 1e-6):.0f} 人次/分**\n"
-                 f"- 行人模式：雙向越線計數，使用原版 ByteTrack 設定")
-    else:
-        stats = (f"### 計數 **{n}** 顆　（待確認 {len(unc)}）\n"
-                 f"- 影片長度 {secs:.2f} 秒（{res.frames} 幀，{fps:.1f} fps）→ 產量 **{n / max(secs, 1e-6):.1f} 顆/秒**\n"
-                 + (f"- 估計輸送帶速度 **{belt:.2f} m/s**（每像素 {MM_PER_PX} mm，僅適用 Tablesort 錄影）\n" if belt > 0 else "")
-                 + "- 警示：" + ("、".join(f"{k} {v} 次" for k, v in alerts.items()) if alerts else "無"))
-        if len(res.classes) > 1:
-            by = Counter(e.label for e in res.events)
-            stats += "\n- 各類別（整條軌跡投票）：" + "、".join(f"{c} **{by.get(c, 0)}**" for c in res.classes)
-    ev = pd.DataFrame([{"幀": e.frame, "時間(秒)": round(e.frame / fps, 3), "工件 ID": e.track_id,
-                        **({"類別": e.label} if len(res.classes) > 1 else {}),
+    return (f"### 計數 **{n}** 顆　（待確認 {unc}）\n"
+            f"- 影片長度 {secs:.2f} 秒（{res.frames} 幀，{fps:.1f} fps）→ 產量 **{n / max(secs, 1e-6):.1f} 顆/秒**\n"
+            + (f"- 估計輸送帶速度 **{belt:.2f} m/s**（每像素 {MM_PER_PX} mm）\n" if belt > 0 else "- 輸送帶速度：無法估計\n")
+            + "- 警示：" + ("、".join(f"{k} {v} 次" for k, v in alerts.items()) if alerts else "無"))
+
+
+def monitor(scene, tracker_name, speed, prompt, progress=gr.Progress()):
+    kind = SCENES[scene]["kind"]
+    opts = {} if kind == "people" else TRACKERS[tracker_name]   # 行人沒有共同運動方向，用原版設定
+    (video,), (w,), fps = run_sides(scene, [opts], speed, 400, prompt, progress)
+    res = w.finish()
+    key = "n_tracks" if kind == "scene" else "count"
+    curve = pd.DataFrame([{"時間(秒)": r["frame"] / fps, "數量": r[key]} for r in res.per_frame])
+    ev = pd.DataFrame([{"幀": e.frame, "時間(秒)": round(e.frame / fps, 2), "ID": e.track_id,
                         "狀態": "待確認" if e.uncertain else "確定", "原因": "、".join(e.flags)} for e in res.events])
-    al = pd.DataFrame([{"幀": a["frame"], "時間(秒)": round(a["frame"] / fps, 3), "類型": a["type"],
-                        "工件 ID": ", ".join(map(str, a["ids"]))} for a in res.alerts])
-    curve = pd.DataFrame([{"時間(秒)": r["frame"] / fps, "累計數量": r["count"]} for r in res.per_frame])
-    return video, stats, ev, al, curve
+    al = pd.DataFrame([{"幀": a["frame"], "時間(秒)": round(a["frame"] / fps, 2), "類型": a["type"],
+                        "ID": ", ".join(map(str, a["ids"]))} for a in res.alerts])
+    return (video, stats_md(scene, w, fps),
+            gr.update(value=curve, label="畫面上追蹤中的數量" if kind == "scene" else "累計數量"),
+            gr.update(value=ev, visible=kind != "scene"), gr.update(value=al, visible=kind == "conveyor"))
 
 
-def compare(sample, speed, max_frames, progress=gr.Progress()):
-    outs = []
-    for name in ("原版 ByteTrack", "改良版（輸送帶速度先驗＋中心距離）"):
-        v, s, *_ = monitor(sample, None, DETECTORS[0], name, speed, 0.75, max_frames, progress=progress)
-        outs += [v, f"**{name}**\n\n" + s]
-    return outs
+def compare(scene, speed, prompt, progress=gr.Progress()):
+    kind = SCENES[scene]["kind"]
+    sides, names = {
+        "conveyor": ([{}, IMPROVED], ["原版 ByteTrack", "改良版（輸送帶速度先驗＋中心距離）"]),
+        "scene": (["perframe", IMPROVED], ["期中做法：每幀各自偵測、計數（不追蹤）", "期末：OWLv2＋改良版追蹤"]),
+        "people": ([dict(high_only=True), {}], ["只用高信心框", "完整 ByteTrack（高＋低信心框）"]),
+    }[kind]
+    videos, workers, fps = run_sides(scene, sides, speed if kind == "conveyor" else 1, 300, prompt, progress)
+    return [gr.update(value=videos[0], label=names[0]), stats_md(scene, workers[0], fps),
+            gr.update(value=videos[1], label=names[1]), stats_md(scene, workers[1], fps)]
+
+
+def scene_controls(scene):
+    kind = SCENES[scene]["kind"]
+    return (gr.update(visible=kind != "people"), gr.update(visible=kind == "conveyor"),
+            gr.update(visible=kind == "scene"))
 
 
 def _fig(path, title, scale=1):
@@ -156,76 +195,53 @@ def _fig(path, title, scale=1):
         gr.Image(str(path), show_label=False)
 
 
-def results_tab():
-    figs = ROOT / "figures"
-    with gr.Row():
-        _fig(figs / "fig0_iou_demo.png", "問題：相鄰兩幀幾乎不重疊", 1)
-        _fig(figs / "fig1_speed.png", "不同輸送帶速度下的計數誤差與 HOTA", 3)
-    with gr.Row():
-        _fig(figs / "fig6_shape_demo.png", "換成圓柱才發現的問題：框的形狀落後", 2)
-        _fig(figs / "fig4_speed_cylinders.png", "圓柱：不同輸送帶速度下的計數誤差與 HOTA", 3)
-    with gr.Row():
-        _fig(figs / "fig7_owl.png", "開放詞彙偵測（OWLv2 零樣本，延續期中專題）＋改良版追蹤")
-    with gr.Row():
-        _fig(figs / "fig2_low_score.png", "低信心框接回的效果（輸送帶）")
-        _fig(figs / "fig3_mot17.png", "MOT17：只用高信心框 vs 完整 ByteTrack")
-    mot = ROOT / "results" / "mot17" / "mot17_val.csv"
-    if mot.exists():
-        df = pd.read_csv(mot)
-        gr.Dataframe(df.round(1), label="MOT17 val_half 各序列結果")
-
-
 with gr.Blocks(title="產線多物件追蹤監控系統") as demo:
-    gr.Markdown("# 產線多物件追蹤監控系統\n以 ByteTrack 為基礎、針對輸送帶改良的工件追蹤、計數與異常監控。"
-                "範例影片：Zenodo Tablesort 光學分選機錄影（192.9 fps，CC BY 4.0）。")
-    with gr.Tab("產線監控"):
+    gr.Markdown("# 產線多物件追蹤監控系統\n以 ByteTrack 為基礎、針對輸送帶改良的多物件追蹤與計數。範例影片："
+                "Zenodo Tablesort 輸送帶錄影（CC BY 4.0）、期中專題的螺絲掉落影片（Mixkit）、MOT17 行人。")
+    with gr.Tab("監控"):
         with gr.Row():
             with gr.Column(scale=1):
-                sample = gr.Dropdown(list(SAMPLES), value=DEFAULT_SAMPLE, label="範例錄影")
-                upload = gr.Video(label="或上傳影片（mp4）", sources=["upload"])
-                detector = gr.Radio(DETECTORS, value=DETECTORS[0], label="偵測器")
-                _p0, _t0 = owl_defaults(DEFAULT_SAMPLE)
-                with gr.Group(visible=False) as owl_box:
-                    prompt = gr.Textbox(_p0, label="文字提示（OWLv2；逗號分隔類別，| 分隔同義描述，只支援英文）",
-                                        info="例：a peppercorn|a small round seed, a green cylinder")
-                    owl_thr = gr.Slider(0.005, 0.15, value=_t0, step=0.001, label="OWLv2 偵測門檻（原始分數）",
-                                        info="預設為前半段錄影的最佳 F1 門檻；這個分數會對應到 ByteTrack 的新軌跡門檻 0.6")
+                scene = gr.Dropdown(list(SCENES), value=DEFAULT, label="範例場景")
                 tracker = gr.Radio(list(TRACKERS), value=list(TRACKERS)[0], label="追蹤器")
-                speed = gr.Slider(1, 8, value=1, step=1, label="輸送帶速度倍率／偵測間隔（每 k 幀處理一幀）")
-                line = gr.Slider(0.3, 0.9, value=0.75, step=0.05, label="計數線位置（畫面高度比例）")
-                maxf = gr.Slider(50, 800, value=400, step=50, label="最多處理幀數")
-                run = gr.Button("開始監控", variant="primary")
+                speed = gr.Slider(1, 8, value=1, step=1, label="輸送帶速度倍率（每 k 幀取一幀）")
+                prompt = gr.Textbox(SCREW_PROMPT, label="文字提示（OWLv2，英文；逗號分隔類別、| 分隔同義描述）",
+                                    visible=False)
+                run = gr.Button("開始", variant="primary")
             with gr.Column(scale=2):
                 video = gr.Video(label="追蹤結果（綠＝已計數、橘＝待確認、紅＝接觸／滯留、藍＝追蹤中）")
                 stats = gr.Markdown()
-                curve = gr.LinePlot(x="時間(秒)", y="累計數量", label="累計數量")
+                curve = gr.LinePlot(x="時間(秒)", y="數量", label="累計數量")
         with gr.Row():
             events = gr.Dataframe(label="計數事件")
             alerts = gr.Dataframe(label="異常警示")
-        detector.change(lambda d: gr.update(visible=d.startswith("OWLv2")), detector, owl_box)
-        sample.change(lambda s: list(owl_defaults(s)), sample, [prompt, owl_thr])
-        run.click(monitor, [sample, upload, detector, tracker, speed, line, maxf, prompt, owl_thr],
-                  [video, stats, events, alerts, curve])
-    with gr.Tab("原版 vs 改良版"):
-        gr.Markdown("同一段錄影、同一個偵測器，只換追蹤器。把速度倍率調高，差距會更明顯。")
+        scene.change(scene_controls, scene, [tracker, speed, prompt])
+        run.click(monitor, [scene, tracker, speed, prompt], [video, stats, curve, events, alerts])
+    with gr.Tab("比較"):
+        note = gr.Markdown(COMPARE_NOTE[SCENES[DEFAULT]["kind"]])
         with gr.Row():
-            c_sample = gr.Dropdown(list(SAMPLES), value=DEFAULT_SAMPLE, label="範例錄影")
+            c_scene = gr.Dropdown(list(SCENES), value=DEFAULT, label="範例場景")
             c_speed = gr.Slider(1, 8, value=2, step=1, label="輸送帶速度倍率")
-            c_max = gr.Slider(50, 800, value=300, step=50, label="最多處理幀數")
+            c_prompt = gr.Textbox(SCREW_PROMPT, label="文字提示（OWLv2）", visible=False)
             c_run = gr.Button("比較", variant="primary")
         with gr.Row():
             with gr.Column():
-                v1 = gr.Video(label="原版 ByteTrack")
+                v1 = gr.Video(label="左")
                 s1 = gr.Markdown()
             with gr.Column():
-                v2 = gr.Video(label="改良版")
+                v2 = gr.Video(label="右")
                 s2 = gr.Markdown()
-        c_run.click(compare, [c_sample, c_speed, c_max], [v1, s1, v2, s2])
+        c_scene.change(lambda s: (COMPARE_NOTE[SCENES[s]["kind"]], *scene_controls(s)[1:]), c_scene,
+                       [note, c_speed, c_prompt])
+        c_run.click(compare, [c_scene, c_speed, c_prompt], [v1, s1, v2, s2])
     with gr.Tab("實驗結果"):
-        results_tab()
-    with gr.Tab("系統說明"):
-        gr.Markdown((ROOT / "src" / "app" / "ABOUT.md").read_text(encoding="utf-8")
-                    if (ROOT / "src" / "app" / "ABOUT.md").exists() else "")
+        figs = ROOT / "figures"
+        with gr.Row():
+            _fig(figs / "fig0_iou_demo.png", "問題：相鄰兩幀幾乎不重疊", 1)
+            _fig(figs / "fig1_speed.png", "不同輸送帶速度下的計數誤差與 HOTA（胡椒粒）", 3)
+        with gr.Row():
+            _fig(figs / "fig7_owl.png", "開放詞彙偵測（OWLv2 零樣本，延續期中專題）＋改良版追蹤")
+        with gr.Row():
+            _fig(figs / "fig3_mot17.png", "MOT17：只用高信心框 vs 完整 ByteTrack")
 
 if __name__ == "__main__":
     demo.queue().launch(server_name="127.0.0.1", server_port=7860, inbrowser=False,

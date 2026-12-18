@@ -1,0 +1,16 @@
+{
+  "video": "screws_falling.mp4（Mixkit #32822，期中專題 Demo 影片）",
+  "frames": 198,
+  "fps": 25.0,
+  "prompt": "screw|a small metal screw with threads|a cam lock nut",
+  "owl_raw_threshold": 0.2,
+  "perframe": {
+    "mean": 15.686868686868687,
+    "mean_abs_diff": 1.0510204081632653
+  },
+  "tracked": {
+    "mean": 30.78787878787879,
+    "mean_abs_diff": 0.061224489795918366
+  },
+  "track_ids": 72
+}
