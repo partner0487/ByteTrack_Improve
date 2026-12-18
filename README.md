@@ -6,6 +6,22 @@
 
 延續期中專題（文字提示的開放詞彙偵測），偵測器也可以換成 **OWLv2**：只輸入文字提示、不需標註與訓練，搭配改良版追蹤每 k 幀偵測一次，k = 2～6 時計數誤差胡椒粒 ≤ 3.3%、圓柱 ≤ 1.4%。
 
+## 介面
+
+Demo 影片（113 秒，含程式說明與操作）：[figures/demo.mp4](figures/demo.mp4)
+
+**產線監控**：選錄影、偵測器與追蹤器，輸出追蹤影片、計數、待確認標記、輸送帶速度與異常警示（接觸／滯留）。
+
+![產線監控](figures/ui/readme_monitor.png)
+
+**原版 vs 改良版**：同一段錄影、同一個偵測器，只換追蹤器。2 倍速時原版 ByteTrack 一顆都數不到，改良版數到 138 顆。
+
+![原版 vs 改良版](figures/ui/readme_compare.png)
+
+**OWLv2 開放詞彙**：輸入文字提示就能偵測，不需標註與訓練；每 k 幀偵測一次，類別由整條軌跡投票決定。
+
+![OWLv2 開放詞彙](figures/ui/readme_owl.png)
+
 ## 安裝
 ```bash
 git clone --recursive https://github.com/partner0487/ByteTrack_Improve.git
