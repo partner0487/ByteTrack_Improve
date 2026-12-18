@@ -38,9 +38,11 @@ _ALL = {
     "輸送帶・胡椒粒": dict(kind="conveyor", src=TABLESORT / "peppercorns_03"),
     "輸送帶・圓柱": dict(kind="conveyor", src=TABLESORT / "cylinders_06"),
     "輸送帶・行李箱（OWLv2 零樣本）": dict(kind="belt", src=SAMPLES / "luggage_belt.mp4", prompt="suitcase|a piece of luggage",
-                                     line=0.6, axis="h", dir=1, raw_thr=0.3),
+                                     line=0.6, axis="h", dir=1, raw_thr=0.3,
+                                     roi=[(0.44, 0), (0.65, 0), (0.65, 1), (0.44, 1)]),   # 只看輸送帶
     "輸送帶・雞蛋（OWLv2 零樣本）": dict(kind="belt", src=SAMPLES / "eggs_belt.mp4", prompt="egg|a white egg",
-                                   line=0.5, axis="v", dir=-1),
+                                   line=0.5, axis="v", dir=-1,
+                                   roi=[(0, 0.86), (0.25, 0.74), (1, 0.10), (1, 0.30), (0, 1)]),   # 沿輸送帶的斜帶狀範圍
     "螺絲掉落（期中專題影片）": dict(kind="scene", src=SAMPLES / "screws_falling.mp4", prompt=SCREW_PROMPT),
     "行人・街道（MOT17-02）": dict(kind="people", src=SAMPLES / "MOT17-02_people.mp4", line=0.5, axis="v"),
     "行人・廣場俯視（MOT17-04）": dict(kind="people", src=SAMPLES / "MOT17-04_people.mp4", line=0.5, axis="h"),
@@ -105,6 +107,7 @@ def make_cfg(scene, fps, tracker_opts):
     belt = sc["kind"] == "belt"
     return MonitorConfig(line_y_frac=sc.get("line", 0.75), line_axis=sc.get("axis", "h"), line_dir=sc.get("dir", 1),
                          fps=fps, mode="conveyor" if belt else sc["kind"], mm_per_px=None if belt else MM_PER_PX,
+                         roi=sc.get("roi"),
                          **(dict(touch_gap_px=-1e9, stall_frames=10 ** 9) if belt else {}),   # 網路影片：不發接觸／滯留警示
                          tracker=TrackerConfig(frame_rate=fps, **tracker_opts))
 

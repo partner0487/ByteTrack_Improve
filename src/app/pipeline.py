@@ -125,6 +125,7 @@ class MonitorConfig:
     line_axis: str = "h"             # "h" 水平線（上下穿越）｜"v" 垂直線（左右穿越）
     line_dir: int = 1                # 輸送帶計數方向：1 座標變大（往下／往右）｜-1 座標變小（往上／往左）
     mm_per_px: float | None = MM_PER_PX   # 像素換算成 mm；None（網路影片不知道實際尺寸）時不顯示輸送帶速度
+    roi: list | None = None          # 偵測範圍（多邊形，畫面比例座標）：中心點在範圍外的偵測框不進追蹤器
     fps: float = 192.9               # 影片實際幀率（換算速度、產量用）
     tracker: TrackerConfig = field(default_factory=lambda: TrackerConfig(belt_prior=True, assoc="center", shape_from_det=True))
     touch_gap_px: float = 4.0        # 兩工件框間距小於此值視為接觸
@@ -205,6 +206,10 @@ class Monitor:
         dets = np.asarray(dets, dtype=float)
         if dets.ndim != 2 or dets.shape[1] < 5:
             dets = dets.reshape(-1, 5)
+        if cfg.roi and len(dets):
+            poly = roi_px(cfg.roi, W, H)
+            inside = [cv2.pointPolygonTest(poly, ((d[0] + d[2]) / 2, (d[1] + d[3]) / 2), False) >= 0 for d in dets]
+            dets = dets[np.array(inside, dtype=bool)]
         tracks = trk.update(dets[:, :5] if len(dets) else np.zeros((0, 5)))
         if dets.shape[1] >= 6 and len(dets):   # 有類別：每條軌跡對到的偵測框，依分數投票給它的類別
             for t in tracks:
@@ -349,9 +354,15 @@ def _panel(im, text):
     cv2.putText(im, text, (10, H - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (25, 25, 25), 2, cv2.LINE_AA)
 
 
+def roi_px(roi, W, H):
+    return np.array([[x * W, y * H] for x, y in roi], dtype=np.float32)
+
+
 def draw(frame, tracks, trk, line_y, events, touching, stalled, speed, cfg, names=None, classes=()):
     im = frame.copy()
     H, W = im.shape[:2]
+    if cfg.roi:                      # 偵測範圍：白色虛線感的細框
+        cv2.polylines(im, [roi_px(cfg.roi, W, H).astype(np.int32)], True, (235, 235, 235), 2, cv2.LINE_AA)
     scene = cfg.mode == "scene"
     if not scene:
         p1, p2 = ((int(line_y), 0), (int(line_y), H)) if cfg.line_axis == "v" else ((0, int(line_y)), (W, int(line_y)))
