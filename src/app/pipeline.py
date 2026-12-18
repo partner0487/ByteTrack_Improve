@@ -77,7 +77,8 @@ class OwlPipelineDetector:
         self.scale = 1.0
         self.raw_thr = 0.03
 
-    def configure(self, prompt_text: str, raw_thr: float, max_area_frac: float | None = None):
+    def configure(self, prompt_text: str, raw_thr: float, max_area_frac: float | None = None,
+                  contain_frac: float | None = None):
         prompts = parse_prompts(prompt_text)
         if not prompts:
             raise ValueError("請輸入至少一個文字提示")
@@ -88,12 +89,23 @@ class OwlPipelineDetector:
         self.raw_thr = float(raw_thr)
         self.scale = 0.6 / self.raw_thr
         self.max_area_frac = max_area_frac   # 去掉把一整堆框成一個的大框（超過畫面此比例）
+        self.contain_frac = contain_frac     # 去掉大部分落在分數更高的框裡的小框（行李箱的把手、吊牌）
 
     def __call__(self, frame):
         d = self.owl(frame, threshold=self.raw_thr * 0.1 / 0.6)   # 只留校正後 ≥ 0.1 的框
         if len(d) and getattr(self, "max_area_frac", None):
             H, W = frame.shape[:2]
             d = d[(d[:, 2] - d[:, 0]) * (d[:, 3] - d[:, 1]) <= self.max_area_frac * H * W]
+        if len(d) > 1 and getattr(self, "contain_frac", None):
+            d = d[np.argsort(-d[:, 4])]
+            keep = []
+            for i, b in enumerate(d):
+                area = max((b[2] - b[0]) * (b[3] - b[1]), 1e-9)
+                inside = any(max(0.0, min(b[2], d[j, 2]) - max(b[0], d[j, 0])) *
+                             max(0.0, min(b[3], d[j, 3]) - max(b[1], d[j, 1])) / area >= self.contain_frac for j in keep)
+                if not inside:
+                    keep.append(i)
+            d = d[keep]
         if len(d):
             d[:, 4] = np.minimum(1.0, d[:, 4] * self.scale)
         return d
@@ -110,7 +122,9 @@ def _iou_one(a, b):
 @dataclass
 class MonitorConfig:
     line_y_frac: float = 0.75        # 計數線位置（畫面高度比例；line_axis="v" 時為寬度比例）
-    line_axis: str = "h"             # "h" 水平線（上下穿越）｜"v" 垂直線（左右穿越，行人橫向走動時）
+    line_axis: str = "h"             # "h" 水平線（上下穿越）｜"v" 垂直線（左右穿越）
+    line_dir: int = 1                # 輸送帶計數方向：1 座標變大（往下／往右）｜-1 座標變小（往上／往左）
+    mm_per_px: float | None = MM_PER_PX   # 像素換算成 mm；None（網路影片不知道實際尺寸）時不顯示輸送帶速度
     fps: float = 192.9               # 影片實際幀率（換算速度、產量用）
     tracker: TrackerConfig = field(default_factory=lambda: TrackerConfig(belt_prior=True, assoc="center", shape_from_det=True))
     touch_gap_px: float = 4.0        # 兩工件框間距小於此值視為接觸
@@ -207,13 +221,15 @@ class Monitor:
             if t.track_id in self.counted or len(t.history) < 2:
                 continue
             ys = [h[1] if cfg.line_axis == "v" else h[2] for h in t.history]
-            crossed = any(a < line_y <= b for a, b in zip(ys[:-1], ys[1:]))
-            if cfg.mode == "people":
-                crossed = crossed or any(b < line_y <= a for a, b in zip(ys[:-1], ys[1:]))
+            fwd = any(a < line_y <= b for a, b in zip(ys[:-1], ys[1:]))
+            back = any(b < line_y <= a for a, b in zip(ys[:-1], ys[1:]))
+            crossed = (fwd or back) if cfg.mode == "people" else (fwd if cfg.line_dir > 0 else back)
             predicted = False
-            if cfg.mode == "conveyor" and not crossed and t.state != TrackState.Tracked and ys[-1] < line_y and t.mean is not None \
-                    and ys[-1] + t.mean[5] >= H * 0.95:
-                crossed, predicted = True, True     # 低幀率：最後一次看到在線前，下一步已離開畫面
+            if cfg.mode == "conveyor" and not crossed and t.state != TrackState.Tracked and t.mean is not None:
+                L = W if cfg.line_axis == "v" else H
+                nxt = ys[-1] + t.mean[4 if cfg.line_axis == "v" else 5]
+                if (ys[-1] < line_y and nxt >= L * 0.95) if cfg.line_dir > 0 else (ys[-1] > line_y and nxt <= L * 0.05):
+                    crossed, predicted = True, True     # 低幀率：最後一次看到在線前，下一步已離開畫面
             if crossed:
                 self.counted.add(t.track_id)
                 flags = []
@@ -263,7 +279,7 @@ class Monitor:
                     by_cls[c] = by_cls.get(c, 0) + 1
         self.per_frame.append({"frame": f, "n_dets": int(len(dets)), "n_tracks": len(tracks),
                                "count": len(self.events), "uncertain": sum(e.uncertain for e in self.events),
-                               "belt_mm_s": speed * MM_PER_PX * cfg.fps, "by_class": by_cls,
+                               "belt_mm_s": speed * (cfg.mm_per_px or 0) * cfg.fps, "by_class": by_cls,
                                "tracks": [(t.track_id, *map(float, t.tlbr)) for t in tracks]})
         if not render:
             return None
@@ -369,8 +385,9 @@ def draw(frame, tracks, trk, line_y, events, touching, stalled, speed, cfg, name
         panel = f"count {len(events)}  (check {sum(e.uncertain for e in events)})"
     else:
         n, u = len(events), sum(e.uncertain for e in events)
-        belt = f"{speed * MM_PER_PX * cfg.fps / 1000:.2f} m/s" if speed > 0 else "n/a"
-        panel = f"count {n}  (check {u})   belt {belt}"
+        panel = f"count {n}  (check {u})"
+        if cfg.mm_per_px:            # 網路影片不知道實際尺寸，不顯示輸送帶速度
+            panel += "   belt " + (f"{speed * cfg.mm_per_px * cfg.fps / 1000:.2f} m/s" if speed > 0 else "n/a")
     _panel(im, panel)
     return im
 

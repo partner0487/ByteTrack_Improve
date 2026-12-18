@@ -4,6 +4,7 @@
 
 選一個範例場景，偵測器與計數方式由場景決定：
 - 輸送帶（Zenodo Tablesort）：自訓 YOLO11s，越線計數＋待確認＋接觸／滯留警示
+- 網路輸送帶影片（行李箱、雞蛋，Mixkit）：OWLv2 文字提示（零樣本，沒訓練過），越線計數
 - 螺絲掉落（期中專題影片）：OWLv2 文字提示（零樣本），統計畫面上的物件數與類別
 - 行人（MOT17）：YOLO11s COCO，越線人次
 """
@@ -36,7 +37,11 @@ SCREW_RAW_THR = 0.2          # OWLv2 原始分數門檻（對應 ByteTrack 新�
 _ALL = {
     "輸送帶・胡椒粒": dict(kind="conveyor", src=TABLESORT / "peppercorns_03"),
     "輸送帶・圓柱": dict(kind="conveyor", src=TABLESORT / "cylinders_06"),
-    "螺絲掉落（期中專題影片）": dict(kind="scene", src=SAMPLES / "screws_falling.mp4"),
+    "輸送帶・行李箱（OWLv2 零樣本）": dict(kind="belt", src=SAMPLES / "luggage_belt.mp4", prompt="suitcase|a piece of luggage",
+                                     line=0.6, axis="h", dir=1, raw_thr=0.3),
+    "輸送帶・雞蛋（OWLv2 零樣本）": dict(kind="belt", src=SAMPLES / "eggs_belt.mp4", prompt="egg|a white egg",
+                                   line=0.5, axis="v", dir=-1),
+    "螺絲掉落（期中專題影片）": dict(kind="scene", src=SAMPLES / "screws_falling.mp4", prompt=SCREW_PROMPT),
     "行人・街道（MOT17-02）": dict(kind="people", src=SAMPLES / "MOT17-02_people.mp4", line=0.5, axis="v"),
     "行人・廣場俯視（MOT17-04）": dict(kind="people", src=SAMPLES / "MOT17-04_people.mp4", line=0.5, axis="h"),
     "行人・商店門口（MOT17-09）": dict(kind="people", src=SAMPLES / "MOT17-09_people.mp4", line=0.5, axis="v"),
@@ -45,6 +50,9 @@ SCENES = {k: v for k, v in _ALL.items() if v["src"].exists()}
 DEFAULT = next(iter(SCENES))
 COMPARE_NOTE = {
     "conveyor": "**原版 ByteTrack vs 改良版**：同一段錄影、同一個偵測器，只換追蹤器。速度倍率調高，差距更明顯。",
+    "belt": "**原版 ByteTrack vs 改良版**：網路上的輸送帶影片，偵測器是 OWLv2（只給文字提示，沒有訓練）。"
+            "行李箱和雞蛋比自己的大小移動得慢，前後幀的框一直重疊，所以速度倍率調到 8 倍兩者都還數對；"
+            "原版要到每幀移動接近物件大小時才會失效（見胡椒粒）。這裡要看的是：改良版在一般情況下不會變差。",
     "scene": "**期中 vs 期末**：同一段期中影片、同一個 OWLv2 偵測器。左邊是期中做法（每幀各自偵測、各自計數），"
              "右邊加上改良版追蹤（同一個物件保持同一個 ID，類別由整條軌跡投票）。",
     "people": "**只用高信心框 vs 完整 ByteTrack**（題目指定的比較）：同一段行人影片、同一個偵測器，"
@@ -61,7 +69,7 @@ def to_h264(src: Path) -> str:
     return str(out)
 
 
-def detector_for(kind, prompt):
+def detector_for(kind, prompt, raw_thr=SCREW_RAW_THR):
     if kind == "conveyor":
         if "yolo" not in _cache:
             _cache["yolo"] = YoloDetector(WEIGHTS)
@@ -74,7 +82,7 @@ def detector_for(kind, prompt):
         _cache["owl"] = OwlPipelineDetector()
     if not parse_prompts(prompt or ""):
         raise gr.Error("請輸入至少一個文字提示（英文）")
-    _cache["owl"].configure(prompt, SCREW_RAW_THR, max_area_frac=0.25)
+    _cache["owl"].configure(prompt, raw_thr, max_area_frac=0.25, contain_frac=0.7 if kind == "belt" else None)
     return _cache["owl"]
 
 
@@ -86,19 +94,25 @@ def frames_for(scene, speed, max_frames):
     cap = cv2.VideoCapture(str(sc["src"]))
     fps, n = cap.get(cv2.CAP_PROP_FPS) or 30, int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     cap.release()
-    return iter_video(sc["src"], max_frames), fps, min(n, max_frames)
+    k = speed if sc["kind"] == "belt" else 1
+    frames = (fr for i, fr in enumerate(iter_video(sc["src"])) if i % k == 0)
+    frames = (fr for _, fr in zip(range(max_frames), frames))
+    return frames, fps / k, min((n + k - 1) // k, max_frames)
 
 
 def make_cfg(scene, fps, tracker_opts):
     sc = SCENES[scene]
-    return MonitorConfig(line_y_frac=sc.get("line", 0.75), line_axis=sc.get("axis", "h"), fps=fps, mode=sc["kind"],
+    belt = sc["kind"] == "belt"
+    return MonitorConfig(line_y_frac=sc.get("line", 0.75), line_axis=sc.get("axis", "h"), line_dir=sc.get("dir", 1),
+                         fps=fps, mode="conveyor" if belt else sc["kind"], mm_per_px=None if belt else MM_PER_PX,
+                         **(dict(touch_gap_px=-1e9, stall_frames=10 ** 9) if belt else {}),   # 網路影片：不發接觸／滯留警示
                          tracker=TrackerConfig(frame_rate=fps, **tracker_opts))
 
 
 def run_sides(scene, sides, speed=1, max_frames=400, prompt="", progress=None):
     """讀一次影格、偵測一次，同時餵給每一邊（追蹤器或期中的逐幀計數），各自輸出標註影片。"""
     kind = SCENES[scene]["kind"]
-    det = detector_for(kind, prompt)
+    det = detector_for(kind, prompt, SCENES[scene].get("raw_thr", SCREW_RAW_THR))
     frames, fps, total = frames_for(scene, int(speed), int(max_frames))
     classes = list(getattr(det, "class_names", []) or []) if kind == "scene" else []
     workers = [PerFrameCounter(classes) if s == "perframe" else Monitor(make_cfg(scene, fps, s), classes) for s in sides]
@@ -145,9 +159,13 @@ def stats_md(scene, w, fps):
         return (f"### 越線人次 **{n}**　（待確認 {unc}）\n"
                 f"- 影片長度 {secs:.1f} 秒（{res.frames} 幀）→ **{60 * n / max(secs, 1e-6):.0f} 人次/分**\n"
                 f"- 共出現 {ids} 個追蹤 ID")
+    alerts = Counter(a["type"] for a in res.alerts)
+    if kind == "belt":
+        return (f"### 計數 **{n}** 個　（待確認 {unc}）\n"
+                f"- 影片長度 {secs:.1f} 秒（{res.frames} 幀）→ 產量 **{60 * n / max(secs, 1e-6):.0f} 個/分**\n"
+                "- 偵測器：OWLv2，只給文字提示，沒有用這段影片訓練或標註")
     bs = [r["belt_mm_s"] for r in res.per_frame if r["belt_mm_s"] > 0]
     belt = float(np.median(bs)) / 1000 if bs else 0
-    alerts = Counter(a["type"] for a in res.alerts)
     return (f"### 計數 **{n}** 顆　（待確認 {unc}）\n"
             f"- 影片長度 {secs:.2f} 秒（{res.frames} 幀，{fps:.1f} fps）→ 產量 **{n / max(secs, 1e-6):.1f} 顆/秒**\n"
             + (f"- 估計輸送帶速度 **{belt:.2f} m/s**（每像素 {MM_PER_PX} mm）\n" if belt > 0 else "- 輸送帶速度：無法估計\n")
@@ -157,7 +175,7 @@ def stats_md(scene, w, fps):
 def monitor(scene, tracker_name, speed, prompt, progress=gr.Progress()):
     kind = SCENES[scene]["kind"]
     opts = {} if kind == "people" else TRACKERS[tracker_name]   # 行人沒有共同運動方向，用原版設定
-    (video,), (w,), fps = run_sides(scene, [opts], speed, 400, prompt, progress)
+    (video,), (w,), fps = run_sides(scene, [opts], speed, 600 if kind == "belt" else 400, prompt, progress)
     res = w.finish()
     key = "n_tracks" if kind == "scene" else "count"
     curve = pd.DataFrame([{"時間(秒)": r["frame"] / fps, "數量": r[key]} for r in res.per_frame])
@@ -174,18 +192,21 @@ def compare(scene, speed, prompt, progress=gr.Progress()):
     kind = SCENES[scene]["kind"]
     sides, names = {
         "conveyor": ([{}, IMPROVED], ["原版 ByteTrack", "改良版（輸送帶速度先驗＋中心距離）"]),
+        "belt": ([{}, IMPROVED], ["原版 ByteTrack（OWLv2 偵測）", "改良版（OWLv2 偵測）"]),
         "scene": (["perframe", IMPROVED], ["期中做法：每幀各自偵測、計數（不追蹤）", "期末：OWLv2＋改良版追蹤"]),
         "people": ([dict(high_only=True), {}], ["只用高信心框", "完整 ByteTrack（高＋低信心框）"]),
     }[kind]
-    videos, workers, fps = run_sides(scene, sides, speed if kind == "conveyor" else 1, 300, prompt, progress)
+    videos, workers, fps = run_sides(scene, sides, speed if kind in ("conveyor", "belt") else 1,
+                                     600 if kind == "belt" else 300, prompt, progress)
     return [gr.update(value=videos[0], label=names[0]), stats_md(scene, workers[0], fps),
             gr.update(value=videos[1], label=names[1]), stats_md(scene, workers[1], fps)]
 
 
 def scene_controls(scene):
-    kind = SCENES[scene]["kind"]
-    return (gr.update(visible=kind != "people"), gr.update(visible=kind == "conveyor"),
-            gr.update(visible=kind == "scene"))
+    sc = SCENES[scene]
+    kind = sc["kind"]
+    return (gr.update(visible=kind != "people"), gr.update(visible=kind in ("conveyor", "belt")),
+            gr.update(visible=kind in ("scene", "belt"), value=sc.get("prompt", "")))
 
 
 def _fig(path, title, scale=1):
@@ -197,7 +218,8 @@ def _fig(path, title, scale=1):
 
 with gr.Blocks(title="產線多物件追蹤監控系統") as demo:
     gr.Markdown("# 產線多物件追蹤監控系統\n以 ByteTrack 為基礎、針對輸送帶改良的多物件追蹤與計數。範例影片："
-                "Zenodo Tablesort 輸送帶錄影（CC BY 4.0）、期中專題的螺絲掉落影片（Mixkit）、MOT17 行人。")
+                "Zenodo Tablesort 輸送帶錄影（CC BY 4.0）、Mixkit 的行李箱與雞蛋輸送帶影片、期中專題的螺絲掉落影片（Mixkit）、"
+                "MOT17 行人。")
     with gr.Tab("監控"):
         with gr.Row():
             with gr.Column(scale=1):

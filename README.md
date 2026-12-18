@@ -10,7 +10,7 @@
 
 Demo 影片（90 秒，含程式說明與操作；比較時會暫停放大說明）：[figures/demo.mp4](figures/demo.mp4)
 
-選一個範例場景就能開始，偵測器與計數方式由場景決定：輸送帶用自訓 YOLO11s 越線計數，期中專題的螺絲影片用 OWLv2 文字提示，行人用 COCO YOLO11s。
+選一個範例場景就能開始，偵測器與計數方式由場景決定：Tablesort 輸送帶用自訓 YOLO11s 越線計數，網路上的行李箱、雞蛋輸送帶影片與期中專題的螺絲影片用 OWLv2 文字提示，行人用 COCO YOLO11s。
 
 **監控（輸送帶）**：追蹤影片、計數、待確認標記、輸送帶速度與異常警示（接觸／滯留）。
 
@@ -19,6 +19,10 @@ Demo 影片（90 秒，含程式說明與操作；比較時會暫停放大說明
 **比較：原版 vs 改良版**：同一段錄影、同一個偵測器，只換追蹤器。2 倍速時原版 ByteTrack 一顆都數不到，改良版數到 138 顆。
 
 ![原版 vs 改良版](figures/ui/readme_compare.png)
+
+**監控（網路輸送帶影片＋OWLv2）**：Mixkit 的行李箱與雞蛋輸送帶影片，只給文字提示（`suitcase`、`egg`），沒有訓練、沒有標註，越線計數與人工核對一致（行李箱 2 個、雞蛋 2 顆）。這兩段物件比自己的大小移動得慢，速度倍率到 8 倍原版 ByteTrack 也數對；原版要到每幀移動接近物件大小才會失效（胡椒粒）。
+
+![監控（行李箱，OWLv2 零樣本）](figures/ui/readme_belt.png)
 
 **比較：期中 vs 期末**：期中專題的螺絲影片、同一個 OWLv2 偵測器。左邊是期中做法（每幀各自偵測、計數），落定後每幀數量的相鄰差約 1 個；右邊加上改良版追蹤，每個物件有固定 ID，相鄰差 0.06 個。影片沒有標註，只比較穩定度。
 
@@ -44,8 +48,8 @@ pip install -r requirements.txt
 conda activate bytetrack
 python -m src.app.app        # 開 http://127.0.0.1:7860
 ```
-範例場景只列出已經準備好的資料：輸送帶需要 `weights/conveyor_yolo11s.pt` 與 `data/zenodo_tablesort/<錄影>/`，螺絲與行人影片用 `python tools/make_samples.py` 產生（見下方資料）。
-螺絲影片場景第一次執行會自動下載 OWLv2（google/owlv2-base-patch16-ensemble，約 600 MB）；文字提示沿用期中格式：逗號分隔類別、`|` 分隔同義描述，只支援英文。
+範例場景只列出已經準備好的資料：Tablesort 輸送帶需要 `weights/conveyor_yolo11s.pt` 與 `data/zenodo_tablesort/<錄影>/`，行李箱、雞蛋、螺絲與行人影片用 `python tools/make_samples.py` 產生（見下方資料）。
+OWLv2 場景第一次執行會自動下載 OWLv2（google/owlv2-base-patch16-ensemble，約 600 MB）；文字提示沿用期中格式：逗號分隔類別、`|` 分隔同義描述，只支援英文。
 
 ## 資料
 | 資料 | 取得方式 | 放置位置 |
@@ -55,7 +59,7 @@ python -m src.app.app        # 開 http://127.0.0.1:7860
 | 作者軌跡 CSV | https://doi.org/10.5281/zenodo.5506551 | `data/zenodo_tablesort/` |
 | MOT17 | https://motchallenge.net/data/MOT17/ | `data/MOT17/MOT17/train/` |
 | ByteTrack 消融權重 | ByteTrack README「ByteTrack_ablation」 | `weights/bytetrack_ablation.pth.tar` |
-| 介面範例影片 | `python tools/make_samples.py`：MOT17-02／04／09 轉成 mp4；下載期中的 Demo 影片 Mixkit #32822（Mixkit 授權不允許轉散布原檔） | `data/samples/` |
+| 介面範例影片 | `python tools/make_samples.py`：MOT17-02／04／09 轉成 mp4；下載 Mixkit #32822（期中的螺絲影片）、#46499（行李箱輸送帶）、#46052（雞蛋輸送帶）（Mixkit 授權不允許轉散布原檔） | `data/samples/` |
 
 Zenodo 單線下載很慢，可用 `bash tools/pdownload.sh <網址> <輸出檔> 16` 分段下載（下載後請比對頁面上的 MD5）。
 

@@ -1,16 +1,18 @@
 """自動操作 Gradio 介面並截圖（報告、README 的「功能截圖」用）。先啟動 python -m src.app.app。
 
-用法：python tools/screenshot_app.py
+用法：python tools/screenshot_app.py [--only belt]
 輸出 figures/ui/：ui_monitor（輸送帶監控）、ui_compare（原版 vs 改良版）、ui_midterm（期中 vs 期末）、
-ui_people（行人）、ui_results（實驗結果）
+ui_people（行人）、ui_belt（網路輸送帶影片＋OWLv2）、ui_results（實驗結果）
 """
+import os
+import sys
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "figures" / "ui"
-URL = "http://127.0.0.1:7860/"
+URL = os.environ.get("APP_URL", "http://127.0.0.1:7860/")
 
 
 def seek(page, t):
@@ -46,6 +48,18 @@ def main():
         page = b.new_page(viewport={"width": 1600, "height": 1000}, device_scale_factor=1.5)
         page.goto(URL)
         page.get_by_role("button", name="開始", exact=True).wait_for()
+
+        # 網路輸送帶影片（行李箱，OWLv2 零樣本）：第 444 幀（輸出 30 fps → 14.8 秒）第二個行李箱越線
+        pick_scene(page, "輸送帶・行李箱（OWLv2 零樣本）")
+        clear_h3(page)
+        page.get_by_role("button", name="開始", exact=True).click()
+        wait_h3(page, "計數")
+        seek(page, 15.4)
+        page.screenshot(path=str(OUT / "ui_belt.png"), full_page=True)
+        if "--only" in sys.argv:
+            b.close()
+            return
+        pick_scene(page, "輸送帶・胡椒粒")
 
         # 1. 監控：輸送帶・胡椒粒（自訓 YOLO11s、改良版、原速）
         page.get_by_role("button", name="開始", exact=True).click()
